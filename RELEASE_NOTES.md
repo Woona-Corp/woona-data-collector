@@ -1,3 +1,24 @@
+## Android 1.6.0 — 2026-11-29
+
+- Add WOONA V2 LIVE recording and sensor stream selection.
+- Add autonomous SD-card recording, session catalog, download and interrupted-transfer recovery.
+- Add local SD recording history, diagnostics and recording import.
+- Support V2 measurement and video time synchronization.
+- Integrate V2 recordings with existing local history and server synchronization.
+- Retain Legacy device support.
+- Improve LIVE packet-loss accounting and recording finalization.
+- Harden diagnostic preview symbolic-link validation.
+
+### Release verification and known limitations
+
+- Local JVM tests: 407 passed, zero failures, errors or skips.
+- Android lint: zero errors, 72 warnings.
+- Debug and unsigned release APK builds completed.
+- Initial physical-device checks completed for V2 LIVE and SD workflows.
+- Occasional LIVE packet loss remains under investigation.
+- LIVE throughput optimization and selective SD record retransmission are deferred to a subsequent release.
+- Android V2 LIVE and SD functionality is not included in the current iOS release.
+- Full instrumentation CI, signed APK verification and distribution remain pending.
 # Woona mobile release notes
 
 ## Android 1.5.9 / iOS 1.5.9 — 2026-11-12
