@@ -52,7 +52,9 @@ class WoonaV2LiveSessionTest {
         assertFalse(first.sequenceGap)
         assertEquals(2, first.block.count)
         assertFalse((session.receive(data(2)).single() as WoonaV2LiveSession.Event.Samples).sequenceGap)
-        assertTrue((session.receive(data(4)).single() as WoonaV2LiveSession.Event.Samples).sequenceGap)
+        val gap = session.receive(data(4)).single() as WoonaV2LiveSession.Event.Samples
+        assertTrue(gap.sequenceGap)
+        assertEquals(1L, gap.missingStreamBlocks)
         val stop = session.stop()
         val stopRaw = WoonaV2Codec.decodeRaw(requireNotNull(WoonaV2Codec.cobsDecode(stop.bytes.dropLast(1).toByteArray())))!!
         assertEquals(WoonaV2Codec.STOP_SESSION, stopRaw.type)
@@ -130,6 +132,7 @@ class WoonaV2LiveSessionTest {
         assertTrue(session.receive(data(1).copy(sequence = first.sequence)).isEmpty())
         val next = session.receive(data(1)).single() as WoonaV2LiveSession.Event.Samples
         assertTrue(next.sequenceGap)
+        assertEquals(0L, next.missingStreamBlocks)
     }
 
     @Test fun outerFrameUint32WrapDoesNotInventLoss() {

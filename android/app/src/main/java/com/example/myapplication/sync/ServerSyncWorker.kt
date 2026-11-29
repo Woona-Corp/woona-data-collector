@@ -33,6 +33,7 @@ import com.example.myapplication.data.markRecordingSyncError
 import com.example.myapplication.data.markRecordingSynced
 import com.example.myapplication.data.markRecordingUploading
 import com.example.myapplication.data.pendingProfileVersionIds
+import com.example.myapplication.data.isIncompleteSdImport
 import com.example.myapplication.data.pendingRecordingIds
 import com.example.myapplication.data.profileSyncRecord
 import com.example.myapplication.data.SyncGapOutcome
@@ -152,7 +153,7 @@ class RecordingSyncWorker(
         val recordingId = inputData.getString(KEY_ID) ?: return Result.failure()
         setForeground(foregroundInfo(recordingId))
         val database = WoonaDatabase(applicationContext)
-        if (database.recording(recordingId)?.questionnaire?.readyForSync() == false) {
+        if (database.isIncompleteSdImport(recordingId) || database.recording(recordingId)?.questionnaire?.readyForSync() == false) {
             database.close()
             return Result.success()
         }

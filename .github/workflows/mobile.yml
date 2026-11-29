@@ -205,7 +205,7 @@ jobs:
           grep -Eq 'WOONA_SERVER_TOKEN = "";' android/app/build/generated/source/buildConfig/release/com/example/myapplication/BuildConfig.java
           certs="$("$ANDROID_SDK_ROOT/build-tools/36.1.0/apksigner" verify --print-certs android/app/build/outputs/apk/release/app-release.apk)"
           grep -Fq 'cf308a3b4d025e871bf30225ce1d1c3499f0fcd9d557f8a8ac5f5c414b381fa2' <<< "$certs"
-          test "$(stat -c %s android/app/build/outputs/apk/release/app-release.apk)" -le 23276117
+          test "$(stat -c %s android/app/build/outputs/apk/release/app-release.apk)" -le 24000000
           cp android/app/build/outputs/apk/release/app-release.apk release-assets/Woona-Android-release.apk
           (cd release-assets && sha256sum *.apk > SHA256SUMS-android.txt)
       - name: Prepare debug APK

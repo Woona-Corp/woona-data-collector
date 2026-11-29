@@ -117,6 +117,46 @@ class DeviceFeatureSmokeTest {
     }
 
     @Test
+    fun rejectedTimeSyncFinalizesPreparedLiveAndCannotSwitchToSdMidStart() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(context.cacheDir, "v2-start-${UUID.randomUUID()}").apply { mkdirs() }
+        val db = com.example.myapplication.data.WoonaDatabase(context, root)
+        val capture = FakePacketCaptureController(File(root, "synthetic.bin").apply { writeBytes(validPacket()) })
+        val listener = object : BleSessionListener {
+            override fun onDeviceFound(device: BleDevice) = Unit
+            override fun onPacketReceived(packetFragment: ByteArray) = Unit
+            override fun onDiagnosticMessage(message: String) = Unit
+            override fun onCaptureReady() = Unit
+            override fun onStateChanged(state: BleSessionState) = Unit
+            override fun onError(message: String, throwable: Throwable?) = Unit
+        }
+        val ble = FakeBleSessionController(listener)
+        val state = DeviceUiStateHolder()
+        val controller = com.example.myapplication.feature.device.DeviceFeatureController(
+            ble, capture, FakeFileShareIntentFactory(), uiStateHolder = state, woonaDatabase = db)
+        try {
+            val profile = db.saveProfile(com.example.myapplication.data.DogQuestionnaire(
+                schemaVersion = 2, animalId = "v2-start", numberOrName = "Synthetic animal"))
+            controller.onV2PreviewConnectRequested("LIVE")
+            state.onV2DiscoveryReady(1, 2049)
+            val recording = controller.createRecordingSession {
+                db.beginRecording(profile.id, com.example.myapplication.data.RecordingSource.LIVE, null)
+            }
+            controller.onV2PreviewConnectRequested("SD", sdMode = true)
+            assertEquals("LIVE", ble.connectedAddress)
+            org.junit.Assert.assertFalse(controller.v2SdModeSelected)
+            // This fake refuses TIME_SYNC before the durable packet writer is open.
+            controller.onV2LiveStartRequested()
+            val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+            while (controller.isDeviceOperationActive() && System.nanoTime() < deadline) Thread.sleep(20)
+            val failed = requireNotNull(db.recording(recording.id))
+            assertEquals(com.example.myapplication.data.RecordingStatus.FAILED, failed.status)
+            assertTrue(failed.captureErrorMessage.orEmpty().contains("TIME_SYNC"))
+            org.junit.Assert.assertFalse(controller.isDeviceOperationActive())
+        } finally { controller.close(); db.close(); root.deleteRecursively() }
+    }
+
+    @Test
     fun v2PreviewDoesNotCreateSessionOrChangePreviousFilesAndCannotReplaceActiveCapture() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File(context.cacheDir, "preview-isolation-${UUID.randomUUID()}").apply { mkdirs() }

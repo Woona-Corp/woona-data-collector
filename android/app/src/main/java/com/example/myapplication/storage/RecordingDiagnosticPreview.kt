@@ -11,10 +11,22 @@ import java.nio.file.LinkOption
 fun readRecordingDiagnosticTail(rootDirectory: File, recordingRelativeDirectory: String,
                                artifactRelativePath: String, maxBytes: Int = 32 * 1024): String? = runCatching {
     require(maxBytes in 1..32 * 1024)
-    val root = rootDirectory.canonicalFile
-    val directory = File(root, recordingRelativeDirectory).absoluteFile.toPath().normalize().toFile()
+    val root = rootDirectory.toPath().toRealPath().toFile()
+
+    val directory = File(root, recordingRelativeDirectory)
+        .absoluteFile.toPath().normalize().toFile()
+
     require(directory.toPath().startsWith(root.toPath()) && directory != root)
-    require(directory.canonicalFile == directory)
+
+    var current = root.toPath()
+
+    for (part in root.toPath().relativize(directory.toPath())) {
+        current = current.resolve(part)
+
+        require(!Files.isSymbolicLink(current))
+        require(Files.isDirectory(current, LinkOption.NOFOLLOW_LINKS))
+        require(current.toRealPath() == current)
+    }
     val file = File(root, artifactRelativePath).absoluteFile.toPath().normalize().toFile()
     require(file.parentFile == directory && file.name == "diagnostics.log")
     require(file.canonicalFile == file && !Files.isSymbolicLink(file.toPath()))

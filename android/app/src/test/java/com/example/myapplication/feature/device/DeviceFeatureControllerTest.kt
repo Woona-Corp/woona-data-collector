@@ -15,6 +15,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.nio.file.Files
 import java.util.zip.ZipFile
 
 class DeviceFeatureControllerTest {
@@ -340,7 +341,7 @@ class DeviceFeatureControllerTest {
 
     @Test
     fun createPacketShareIntent_sharesPacketFile() {
-        val packetFile = File("/tmp/share-packet.bin")
+        val packetFile = temporaryTestFile("share-packet", ".bin")
         packetFile.writeText("packet")
         val shareFactory = FakeFileShareIntentFactory()
         val controller = DeviceFeatureController(
@@ -364,7 +365,7 @@ class DeviceFeatureControllerTest {
 
     @Test
     fun createRawShareIntent_sharesRawFile() {
-        val rawFile = File("/tmp/share-raw.binlog")
+        val rawFile = temporaryTestFile("share-raw", ".binlog")
         rawFile.writeText("raw")
         val shareFactory = FakeFileShareIntentFactory()
         val controller = DeviceFeatureController(
@@ -387,7 +388,7 @@ class DeviceFeatureControllerTest {
 
     @Test
     fun createLogShareIntent_sharesLogFile() {
-        val logFile = File("/tmp/share-log.log")
+        val logFile = temporaryTestFile("share-log", ".log")
         logFile.writeText("log")
         val shareFactory = FakeFileShareIntentFactory()
         val controller = DeviceFeatureController(
@@ -410,7 +411,7 @@ class DeviceFeatureControllerTest {
 
     @Test
     fun createCsvShareIntent_generatesChannelCsvFromPacketDump() {
-        val packetFile = File("/tmp/share-csv.bin").apply {
+        val packetFile = temporaryTestFile("share-csv", ".bin").apply {
             writeBytes(
                 packet(
                     counter = 10,
@@ -452,7 +453,7 @@ class DeviceFeatureControllerTest {
 
     @Test
     fun createCsvShareIntent_usesCaptureReadyTimeInsteadOfConnectTapTime() {
-        val packetFile = File("/tmp/share-csv-capture-ready.bin").apply {
+        val packetFile = temporaryTestFile("share-csv-capture-ready", ".bin").apply {
             writeBytes(
                 packet(
                     counter = 10,
@@ -497,7 +498,7 @@ class DeviceFeatureControllerTest {
 
     @Test
     fun createCsvShareIntent_preservesSessionTimeBaseAfterDisconnect() {
-        val packetFile = File("/tmp/share-csv-disconnect.bin").apply {
+        val packetFile = temporaryTestFile("share-csv-disconnect", ".bin").apply {
             writeBytes(
                 packet(
                     counter = 10,
@@ -544,7 +545,7 @@ class DeviceFeatureControllerTest {
 
     @Test
     fun createAllFilesShareIntent_sharesAllAvailableSessionArtifacts() {
-        val packetFile = File("/tmp/share-all-packet.bin").apply {
+        val packetFile = temporaryTestFile("share-all-packet", ".bin").apply {
             writeBytes(
                 packet(
                     counter = 10,
@@ -555,8 +556,8 @@ class DeviceFeatureControllerTest {
                 ),
             )
         }
-        val rawFile = File("/tmp/share-all-raw.binlog").apply { writeText("raw") }
-        val logFile = File("/tmp/share-all-log.log").apply { writeText("log") }
+        val rawFile = temporaryTestFile("share-all-raw", ".binlog").apply { writeText("raw") }
+        val logFile = temporaryTestFile("share-all-log", ".log").apply { writeText("log") }
         val shareFactory = FakeFileShareIntentFactory()
         val controller = DeviceFeatureController(
             bleSessionController = FakeBleSessionController(),
@@ -635,7 +636,7 @@ class DeviceFeatureControllerTest {
 
     @Test
     fun createSessionArchive_packagesAllAvailableSessionArtifacts() {
-        val packetFile = File("/tmp/archive-packet.bin").apply {
+        val packetFile = temporaryTestFile("archive-packet", ".bin").apply {
             writeBytes(
                 packet(
                     counter = 10,
@@ -646,9 +647,9 @@ class DeviceFeatureControllerTest {
                 ),
             )
         }
-        val rawFile = File("/tmp/archive-raw.binlog").apply { writeText("raw") }
-        val logFile = File("/tmp/archive-log.log").apply { writeText("log") }
-        val archiveDirectory = File("/tmp/woona-archive-test").apply { mkdirs() }
+        val rawFile = temporaryTestFile("archive-raw", ".binlog").apply { writeText("raw") }
+        val logFile = temporaryTestFile("archive-log", ".log").apply { writeText("log") }
+        val archiveDirectory = Files.createTempDirectory("woona-archive-test").toFile()
         val controller = DeviceFeatureController(
             bleSessionController = FakeBleSessionController(),
             packetCaptureController = FakePacketCaptureController(
@@ -697,9 +698,9 @@ class DeviceFeatureControllerTest {
 
     @Test
     fun canShareFiles_remainAvailableAfterDisconnectForCompletedSession() {
-        val packetFile = File("/tmp/share-disconnect-packet.bin").apply { writeText("packet") }
-        val rawFile = File("/tmp/share-disconnect-raw.binlog").apply { writeText("raw") }
-        val logFile = File("/tmp/share-disconnect-log.log").apply { writeText("log") }
+        val packetFile = temporaryTestFile("share-disconnect-packet", ".bin").apply { writeText("packet") }
+        val rawFile = temporaryTestFile("share-disconnect-raw", ".binlog").apply { writeText("raw") }
+        val logFile = temporaryTestFile("share-disconnect-log", ".log").apply { writeText("log") }
         val controller = DeviceFeatureController(
             bleSessionController = FakeBleSessionController(),
             packetCaptureController = FakePacketCaptureController(
@@ -742,9 +743,9 @@ class DeviceFeatureControllerTest {
 
     @Test
     fun shareIntents_useSingleFrozenSnapshotAcrossFiles() {
-        val packetFile = File("/tmp/share-snapshot-packet.bin").apply { writeText("packet-v1") }
-        val rawFile = File("/tmp/share-snapshot-raw.binlog").apply { writeText("raw-v1") }
-        val logFile = File("/tmp/share-snapshot-log.log").apply { writeText("log-v1") }
+        val packetFile = temporaryTestFile("share-snapshot-packet", ".bin").apply { writeText("packet-v1") }
+        val rawFile = temporaryTestFile("share-snapshot-raw", ".binlog").apply { writeText("raw-v1") }
+        val logFile = temporaryTestFile("share-snapshot-log", ".log").apply { writeText("log-v1") }
         val shareFactory = FakeFileShareIntentFactory()
         val controller = DeviceFeatureController(
             bleSessionController = FakeBleSessionController(),
@@ -783,7 +784,7 @@ class DeviceFeatureControllerTest {
 
     @Test
     fun disconnectRequested_deletesExistingSnapshotFiles() {
-        val packetFile = File("/tmp/share-cleanup-packet.bin").apply { writeText("packet-v1") }
+        val packetFile = temporaryTestFile("share-cleanup-packet", ".bin").apply { writeText("packet-v1") }
         val shareFactory = FakeFileShareIntentFactory()
         val controller = DeviceFeatureController(
             bleSessionController = FakeBleSessionController(),
@@ -822,6 +823,14 @@ class DeviceFeatureControllerTest {
         return BleSessionCsvExporter(
             timestampFormatter = { millis -> "time-$millis" },
         )
+    }
+
+    private fun temporaryTestFile(prefix: String, suffix: String): File {
+        val directory = Files.createTempDirectory("device-controller-test").toFile().apply { deleteOnExit() }
+        return File(directory, "$prefix$suffix").apply {
+            createNewFile()
+            deleteOnExit()
+        }
     }
 }
 
@@ -928,7 +937,7 @@ private class FakeBleSessionController : BleSessionController {
 
 private class FakePacketCaptureController(
     private val submitResult: PacketSubmitResult = PacketSubmitResult.ACCEPTED,
-    private val currentFile: File? = File("/tmp/non-existent-share.bin"),
+    private val currentFile: File? = File(System.getProperty("java.io.tmpdir"), "non-existent-share.bin"),
     private val currentPacketFile: File? = currentFile,
     private val currentRawFile: File? = null,
     private val currentLogFile: File? = null,

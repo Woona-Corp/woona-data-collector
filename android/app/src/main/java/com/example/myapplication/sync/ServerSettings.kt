@@ -65,6 +65,7 @@ data class ServerSyncUiState(
     val operationMessage: String? = null,
     val accountId: String? = null,
     val storage: ServerStorageUiState = ServerStorageUiState(),
+    val lastErrorItem: String? = null,
 ) {
     val isConfigured: Boolean get() = status != ServerSyncStatus.NOT_CONFIGURED
 }

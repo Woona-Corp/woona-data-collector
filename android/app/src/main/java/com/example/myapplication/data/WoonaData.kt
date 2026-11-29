@@ -1242,10 +1242,17 @@ class WoonaDatabase(
         questionnaire: SessionQuestionnaire?,
         zoneId: ZoneId = ZoneId.systemDefault(),
         now: Instant = Instant.now(),
+        id: String = UUID.randomUUID().toString(),
+        profileVersionId: String? = null,
     ): Recording {
         val selectedProfile = requireNotNull(profile(profileId)) { "Unknown dog profile" }
+        val capturedProfile = profileVersionId?.let { version ->
+            requireNotNull(profileSyncRecord(version)?.takeIf { it.dogId == profileId }) { "Profile version belongs to another animal or is missing" }
+        }
+        val animalId = capturedProfile?.let { dogQuestionnaireFromJson(it.questionnaireJson).animalId }
+            ?: selectedProfile.questionnaire.animalId
         val linkedQuestionnaire = if (questionnaire?.schemaVersion == 2) questionnaire.copy(
-            animalId = selectedProfile.questionnaire.animalId,
+            animalId = animalId,
             sessionDate = if (source == RecordingSource.LIVE) now.atZone(zoneId).toLocalDate().toString() else questionnaire.sessionDate,
             startTime = if (source == RecordingSource.LIVE) now.atZone(zoneId).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")) else questionnaire.startTime,
         ) else questionnaire
@@ -1254,7 +1261,6 @@ class WoonaDatabase(
                 "Session questionnaire is incomplete: ${questionnaire.validate().errors.keys.joinToString()}"
             }
         }
-        val id = UUID.randomUUID().toString()
         val startedAt = sessionStartInstant(questionnaire, zoneId, now)
         val timezone = zoneId.id
         val relativeDirectory = recordingRelativeDirectory(profileId, id, startedAt, timezone)
@@ -1262,7 +1268,7 @@ class WoonaDatabase(
         val values = ContentValues().apply {
             put("id", id)
             put("dog_id", profileId)
-            put("dog_profile_version_id", requireNotNull(profile(profileId)).profileVersionId)
+            put("dog_profile_version_id", capturedProfile?.profileVersionId ?: selectedProfile.profileVersionId)
             put("source", source.value)
             put("status", RecordingStatus.PREPARING.value)
             put("session_label", questionnaire?.sessionLabel ?: "Imported replay")
@@ -1435,12 +1441,12 @@ class WoonaDatabase(
     ): File {
         val recording = requireNotNull(recording(recordingId))
         require(metadata.recordingId == recordingId && metadata.profileId == recording.profileId)
-        val profile = requireNotNull(profile(recording.profileId))
+        val profile = requireNotNull(profileSyncRecord(recording.profileVersionId)?.takeIf { it.dogId == recording.profileId })
         val directory = recordingDirectory(recording.relativeDirectory)
         val target = File(directory, "sync.json")
         val temporary = File(directory, "sync.json.tmp")
         temporary.writeText(
-            metadata.toJson(profile.questionnaire, recording.questionnaire),
+            metadata.toJson(dogQuestionnaireFromJson(profile.questionnaireJson), recording.questionnaire),
             Charsets.UTF_8,
         )
         try {
@@ -1487,7 +1493,11 @@ class WoonaDatabase(
                         else -> "unavailable"
                     },
                 )
-                put("sensor_clock_quality", if (metadata.sensor == null) "unavailable" else "first_packet_arrival")
+                put("sensor_clock_quality", when {
+                    metadata.sensor == null -> "unavailable"
+                    metadata.sensor.event in setOf("v2_time_sync", "first_v2_sensor_packet_timesync_mapped", "v2_time_sync_anchor") -> "calibrated"
+                    else -> "first_packet_arrival"
+                })
                 put("overall_sync_quality", metadata.video?.synchronizationQuality ?: "unavailable")
                 put("updated_at_utc", now.toString())
             },

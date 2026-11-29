@@ -24,31 +24,94 @@ import org.junit.Test
 class V2PreviewUiTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
-    @Test fun pickerDefaultsToRecordingAndRoutesExplicitPreviewWithoutAnimalQuestionnaire() {
-        val ordinary = mutableListOf<String>()
-        val preview = mutableListOf<String>()
-        compose.setContent {
-            AppLocalizationProvider(AppLanguage.ENGLISH, AppTextResolver(compose.activity) { AppLanguage.ENGLISH }) {
-                MaterialTheme {
-                    DeviceOverviewScreen(
-                        DeviceUiState(foundDevices = listOf(DeviceListItem("Synthetic V2 sensor", "AA:BB"))),
-                        onStartScan = {}, onConnect = ordinary::add, onDisconnect = {},
-                        onV2PreviewConnect = preview::add, showReplayAction = false, onReplayRequest = {},
-                    )
-                }
+@Test fun pickerDefaultsToLegacyAndRoutesAllConnectionModes() {
+    val ordinary = mutableListOf<String>()
+    val preview = mutableListOf<String>()
+    val sd = mutableListOf<String>()
+
+    compose.setContent {
+        AppLocalizationProvider(
+            AppLanguage.ENGLISH,
+            AppTextResolver(compose.activity) { AppLanguage.ENGLISH }
+        ) {
+            MaterialTheme {
+                DeviceOverviewScreen(
+                    DeviceUiState(
+                        foundDevices = listOf(
+                            DeviceListItem("Synthetic V2 sensor", "AA:BB")
+                        )
+                    ),
+                    onStartScan = {},
+                    onConnect = ordinary::add,
+                    onDisconnect = {},
+                    onV2PreviewConnect = preview::add,
+                    onV2SdConnect = sd::add,
+                    showReplayAction = false,
+                    onReplayRequest = {},
+                )
             }
         }
-        compose.onNodeWithText("New connection").performClick()
-        compose.onNodeWithTag("ble.purpose.recording").assertIsSelected()
-        compose.onNodeWithTag("ble.purpose.v2").performClick()
-        compose.onNodeWithText("Connect only to an idle sensor.", substring = true).assertExists()
-        compose.onNodeWithText("Synthetic V2 sensor").performClick()
-        compose.runOnIdle { assertEquals(listOf("AA:BB"), preview); assertEquals(emptyList<String>(), ordinary) }
-        compose.onNodeWithText("New connection").performClick()
-        compose.onNodeWithTag("ble.purpose.recording").assertIsSelected()
-        compose.onNodeWithText("Synthetic V2 sensor").performClick()
-        compose.runOnIdle { assertEquals(listOf("AA:BB"), ordinary) }
     }
+
+    // Legacy is selected initially.
+    compose.onNodeWithTag("session.mode.legacy")
+        .assertIsSelected()
+
+    // Explicit V2 LIVE connection.
+    compose.onNodeWithTag("session.mode.preview")
+        .performClick()
+        .assertIsSelected()
+
+    compose.onNodeWithText("New connection").performClick()
+
+    compose.onNodeWithText(
+        "Connect only to an idle sensor.",
+        substring = true
+    ).assertExists()
+
+    compose.onNodeWithText("Synthetic V2 sensor").performClick()
+
+    compose.runOnIdle {
+        assertEquals(listOf("AA:BB"), preview)
+        assertEquals(emptyList<String>(), ordinary)
+        assertEquals(emptyList<String>(), sd)
+    }
+
+    // Selected mode is retained after closing the dialog.
+    compose.onNodeWithTag("session.mode.preview")
+        .assertIsSelected()
+
+    // Explicit Legacy connection.
+    compose.onNodeWithTag("session.mode.legacy")
+        .performClick()
+        .assertIsSelected()
+
+    compose.onNodeWithText("New connection").performClick()
+    compose.onNodeWithText("Synthetic V2 sensor").performClick()
+
+    compose.runOnIdle {
+        assertEquals(listOf("AA:BB"), ordinary)
+        assertEquals(listOf("AA:BB"), preview)
+        assertEquals(emptyList<String>(), sd)
+    }
+
+    // Explicit V2 SD connection.
+    compose.onNodeWithTag("session.mode.sd")
+        .performClick()
+        .assertIsSelected()
+
+    compose.onNodeWithText("New connection").performClick()
+    compose.onNodeWithText("Synthetic V2 sensor").performClick()
+
+    compose.runOnIdle {
+        assertEquals(listOf("AA:BB"), ordinary)
+        assertEquals(listOf("AA:BB"), preview)
+        assertEquals(listOf("AA:BB"), sd)
+    }
+
+    compose.onNodeWithTag("session.mode.sd")
+        .assertIsSelected()
+}
 
     @Test fun failedPreviewRetainsConnectionAndManualDisconnectRequiresConfirmation() {
         var disconnects = 0

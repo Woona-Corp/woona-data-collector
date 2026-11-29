@@ -2,6 +2,14 @@ package com.example.myapplication.data
 
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.example.myapplication.protocol.V2Frame
+import com.example.myapplication.protocol.WoonaV2Codec
+import com.example.myapplication.protocol.WoonaV2TimeSync
+import com.example.myapplication.storage.V2SdRecordingImporter
+import com.example.myapplication.storage.V2SdSessionMedia
+import com.example.myapplication.storage.V2StoredRecordStore
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.io.File
 import java.time.Instant
 import java.time.ZoneId
@@ -274,6 +282,65 @@ class WoonaDatabaseTest {
         assertEquals(local.id, database.recording(local.id)?.id)
         assertEquals("packet data", database.resolveRelativePath(local.artifacts.single().relativePath).readText())
         assertTrue(result.conflicts > 0)
+    }
+
+    @Test
+    fun sdImportValidatesRawFilesAndRepairsMissingMarkerUsingOriginalProfileVersion() {
+        val profile = database.saveProfile(completeDogQuestionnaire("SD at capture"))
+        val sequence = 9L
+        val address = "synthetic sensor"
+        val store = V2StoredRecordStore(root, address)
+        val clock = WoonaV2TimeSync.Sample(1, 10_000, 20_000_000, 400, 1)
+        V2SdSessionMedia(root, address, sequence, 1, 1, 60, clock, 30_000_000,
+            1_700_000_000_000, profile.id, completeSessionQuestionnaire(), profile.profileVersionId).writeStarted()
+        val payload = ByteBuffer.allocate(42).order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(sequence).putInt(0).putInt(1).putLong(15_000).putInt(833)
+            .putShort(1).putShort(1).put(1).put(1).put(1).put(0).putShort(2).putShort(0).putShort(42).array()
+        store.save(V2Frame(WoonaV2Codec.STORED_DATA, 0, 12, 0, payload))
+        val latest = database.saveProfile(completeDogQuestionnaire("SD at import"), profile.id)
+        assertNotEquals(profile.profileVersionId, latest.profileVersionId)
+        val spool = store.mediaDirectory(sequence)
+        val file = File(spool, "record-0000000000.frame")
+        val original = file.readBytes()
+        file.writeBytes(original.copyOf(original.size - 1))
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            V2SdRecordingImporter.importCompleted(root, address, sequence, 1, database)
+        }
+        assertTrue(database.recentRecordings(profile.id).isEmpty())
+        file.writeBytes(original)
+        val id = requireNotNull(V2SdRecordingImporter.importCompleted(root, address, sequence, 1, database))
+        val marker = File(spool, "recording-id.txt")
+        assertTrue(marker.delete())
+        assertEquals(id, V2SdRecordingImporter.importCompleted(root, address, sequence, 1, database))
+        assertEquals(id, marker.readText().trim())
+        assertEquals(id, database.recentRecordings(profile.id).single().id)
+        database.hashPendingArtifacts()
+        val sync = requireNotNull(database.recordingSyncRecord(id))
+        assertEquals(profile.profileVersionId, sync.profileVersionId)
+        assertEquals("calibrated", sync.sync.sensorClockQuality)
+        assertEquals(25_000_000L, sync.sync.firstSensorPacketMonotonicNs)
+        assertTrue(id in database.pendingRecordingIds())
+        org.junit.Assert.assertArrayEquals(original, file.readBytes())
+    }
+
+    @Test
+    fun unconfiguredLegacyRecordingRetriesWhileIncompleteSdImportStaysLocal() {
+        val profile = database.saveProfile(completeDogQuestionnaire("SD queue"))
+        val legacy = database.beginRecording(profile.id, RecordingSource.LIVE, completeSessionQuestionnaire())
+        val sd = database.beginRecording(profile.id, RecordingSource.LIVE, completeSessionQuestionnaire())
+        for (recording in listOf(legacy, sd)) {
+            database.finishRecording(recording.id, RecordingStatus.COMPLETED)
+            database.markRecordingSyncError(recording.id, false, "server_not_configured", "")
+            database.writableDatabase.execSQL("UPDATE recordings SET questionnaire_validation_state='legacy_incomplete',protocol_version=? WHERE id=?",
+                arrayOf(if (recording.id == sd.id) "v2-storage" else null, recording.id))
+        }
+        assertTrue(database.isIncompleteSdImport(sd.id))
+        assertFalse(database.isIncompleteSdImport(legacy.id))
+        assertEquals(listOf(legacy.id), database.pendingRecordingIds())
+        assertEquals(1, database.serverSyncCounts().failed)
+        database.writableDatabase.execSQL("UPDATE recordings SET questionnaire_validation_state='complete' WHERE id=?", arrayOf(sd.id))
+        assertEquals(setOf(legacy.id, sd.id), database.pendingRecordingIds().toSet())
+        assertEquals(2, database.serverSyncCounts().failed)
     }
 
     @Test

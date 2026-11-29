@@ -154,6 +154,38 @@ fun createDeviceFeatureController(
             }
         }
     }
+    val submitV2CanonicalFragment: (ByteArray, Long, Long) -> PacketSubmitResult = {
+            packet,
+            receivedAtMillis,
+            receivedAtMonotonicNs,
+        ->
+        when (
+            val submitResult = packetCaptureController.submitV2Canonical(
+                packet,
+                receivedAtMillis,
+                receivedAtMonotonicNs,
+            )
+        ) {
+            PacketSubmitResult.ACCEPTED -> submitResult
+            PacketSubmitResult.REJECTED -> {
+                Log.d("BLE_QUEUE", "Dropping V2 canonical packet after capture shutdown")
+                submitResult
+            }
+            PacketSubmitResult.OVERFLOW -> {
+                val message = appTextResolver.getString(R.string.packet_queue_overflow_stopped)
+                val owner = deviceFeatureController?.captureIdentity()
+                packetCaptureController.stopCapture()
+                mainHandler.post {
+                    if (deviceFeatureController?.captureIdentity() == owner) {
+                        deviceFeatureController?.onSessionError(message) ?: uiStateHolder.showError(message)
+                        bleSessionController?.close()
+                    }
+                }
+                Log.e("BLE_QUEUE", message)
+                submitResult
+            }
+        }
+    }
     // UI-only bounded buffer. It must not become the durable V2 acquisition path.
     val v2Timeline = V2PreviewTimeline()
     val v2PreviewLock = Any()
@@ -266,6 +298,43 @@ fun createDeviceFeatureController(
                 }
             }
 
+            override fun onV2StorageFrame(frame: com.example.myapplication.protocol.V2Frame) {
+                deviceFeatureController?.onV2StorageFrame(frame)
+            }
+
+            override fun onV2StorageFailure(reason: String) {
+                deviceFeatureController?.onV2StorageFailure(reason)
+            }
+
+            override fun onV2TimeSyncStatus(status: com.example.myapplication.protocol.WoonaV2TimeSync.Diagnostics) {
+                v2OnMain { deviceFeatureController?.onV2TimeSyncStatus(status) }
+            }
+
+            override fun onV2SdCaptureStarted(sessionId: Long, storageSeq: Long,
+                                              streamMask: Long, durationSeconds: Int) {
+                v2OnMain { deviceFeatureController?.onV2SdCaptureStarted(
+                    sessionId, storageSeq, streamMask, durationSeconds) }
+            }
+            override fun onV2SdDiagnosticBefore(
+                capture: com.example.myapplication.protocol.WoonaV2StorageDiagnostics.Capture,
+            ) {
+                v2OnMain { deviceFeatureController?.onV2SdDiagnosticBefore(capture) }
+            }
+            override fun onV2SdDiagnosticsCompleted(
+                storageSeq: Long,
+                after: com.example.myapplication.protocol.WoonaV2StorageDiagnostics.Capture,
+                sessionInfo: com.example.myapplication.protocol.WoonaV2StorageDiagnostics.SessionInfoCapture,
+            ) {
+                v2OnMain { deviceFeatureController?.onV2SdDiagnosticsCompleted(
+                    storageSeq, after, sessionInfo) }
+            }
+            override fun onV2SdCaptureStopped(sessionId: Long, storageSeq: Long) {
+                v2OnMain { deviceFeatureController?.onV2SdCaptureStopped(sessionId, storageSeq) }
+            }
+            override fun onV2SdCaptureFailure(message: String) {
+                v2OnMain { deviceFeatureController?.onV2SdCaptureFailure(message) }
+            }
+
             override fun onV2FrameRejections(total: Long) {
                 if (deviceFeatureController?.isV2PreviewForeground() != true) return
                 val schedule = synchronized(v2PreviewLock) {
@@ -296,6 +365,15 @@ fun createDeviceFeatureController(
             }
 
             override fun onV2LiveSamples(event: WoonaV2LiveSession.Event.Samples) {
+                // WOONA_STAGE5_V2_LIVE_DURABLE: durable storage is independent from the bounded chart queue.
+                deviceFeatureController?.prepareV2LiveDurableFragment(event)?.let { durable ->
+                    submitV2CanonicalFragment(
+                        durable.packet,
+                        durable.wallClockMillis,
+                        durable.monotonicNs,
+                    )
+                }
+
                 if (deviceFeatureController?.isV2PreviewForeground() != true) return
                 val schedulePreview = synchronized(v2PreviewLock) {
                     v2ReceivedPending++
@@ -314,7 +392,8 @@ fun createDeviceFeatureController(
             }
 
             override fun onV2LiveStopped(sessionId: Long) {
-                v2OnMain { uiStateHolder.onV2LiveStopped() }
+                v2OnMain { deviceFeatureController?.onV2LiveStopped(sessionId)
+                    ?: uiStateHolder.onV2LiveStopped() }
             }
 
             override fun onStateChanged(state: BleSessionState) {
@@ -327,7 +406,7 @@ fun createDeviceFeatureController(
 
             override fun onError(message: String, throwable: Throwable?) {
                 transportOnMain {
-                    if (message.startsWith("V2 discovery failed:")) {
+                    if (message.startsWith("V2 discovery failed:") && deviceFeatureController?.isV2LiveRecordingActive() != true) {
                         // Diagnostic V2 negotiation is not a Legacy capture failure.
                         uiStateHolder.onV2DiscoveryFailed(message)
                     } else {
@@ -430,6 +509,7 @@ fun createDeviceFeatureController(
         },
         woonaDatabase = woonaDatabase,
         snapshotDirectory = snapshotDirectory,
+        v2StorageRootDir = filesDir,
         onRecordingChanged = onRecordingChanged,
         videoRecorder = AndroidVideoRecorder(context),
         polarSessionManager = polarSessionManager,
@@ -480,7 +560,7 @@ object DeviceFeatureControllerHolder {
 
     fun requestStop(candidate: DeviceFeatureController? = null) {
         val activeController = synchronized(this) { controller?.takeIf { candidate == null || it === candidate } }
-        activeController?.requestDisconnect(stopExecutor)?.whenComplete { _, failure ->
+        activeController?.requestCaptureStop(stopExecutor)?.whenComplete { _, failure ->
             if (failure != null) CaptureServiceBridge.onStopFailed?.invoke()
         }
     }
