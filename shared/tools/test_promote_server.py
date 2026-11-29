@@ -26,7 +26,7 @@ def digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def synthetic(path, *, compressed=False, mutate=None, extra=None):
+def synthetic(path, *, compressed=False, mutate=None, extra=None, wrapped=False):
     layer = b"synthetic layer contents"
     config = {"os": "linux", "architecture": "amd64", "rootfs": {"type": "layers", "diff_ids": [digest(layer)]}}
     if mutate:
@@ -44,8 +44,19 @@ def synthetic(path, *, compressed=False, mutate=None, extra=None):
     cfg = descriptor(config_raw, "config.v1+json")
     layers = [descriptor(layer, "layer.v1.tar" + ("+gzip" if compressed else ""))]
     manifest = descriptor(p.canonical({"schemaVersion": 2, "config": cfg, "layers": layers}), "manifest.v1+json")
+    producer = manifest["digest"]
+    root_manifest = manifest
+    if wrapped:
+        image = dict(manifest, platform={"os": "linux", "architecture": "amd64"})
+        attestation = descriptor(p.canonical({"schemaVersion": 2, "config": cfg, "layers": []}), "manifest.v1+json")
+        attestation.update(platform={"os": "unknown", "architecture": "unknown"},
+                           annotations={"vnd.docker.reference.type": "attestation-manifest",
+                                        "vnd.docker.reference.digest": manifest["digest"]})
+        wrapper = descriptor(p.canonical({"schemaVersion": 2, "manifests": [image, attestation]}), "index.v1+json")
+        producer = wrapper["digest"]
+        root_manifest = wrapper
     blobs["oci-layout"] = p.canonical({"imageLayoutVersion": "1.0.0"})
-    blobs["index.json"] = p.canonical({"schemaVersion": 2, "manifests": [manifest]})
+    blobs["index.json"] = p.canonical({"schemaVersion": 2, "manifests": [root_manifest]})
     with tarfile.open(path, "w") as archive:
         for name, raw in blobs.items():
             info = tarfile.TarInfo(name)
@@ -55,7 +66,7 @@ def synthetic(path, *, compressed=False, mutate=None, extra=None):
             info = tarfile.TarInfo(extra[0])
             info.type = extra[1]
             archive.addfile(info, io.BytesIO())
-    return digest(path.read_bytes()), cfg["digest"], manifest["digest"]
+    return digest(path.read_bytes()), cfg["digest"], producer
 
 
 def plan():
@@ -79,6 +90,17 @@ class ArchiveTests(unittest.TestCase):
                 manifest_producer = p.image_binding(path, checksum, manifest)
                 self.assertEqual(manifest_producer["producer_kind"], "platform-manifest")
                 self.assertEqual(manifest_producer["config"], config)
+
+    def test_buildx_wrapper_with_linked_attestation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "image.tar"
+            checksum, config, index = synthetic(path, compressed=True, wrapped=True)
+            result = p.image_binding(path, checksum, index)
+            self.assertEqual(result["producer"], index)
+            self.assertEqual(result["producer_kind"], "image-index")
+            self.assertEqual(result["config"], config)
+            self.assertNotEqual(result["manifest"], index)
+            self.assertEqual(p.image_binding(path, checksum, config)["producer_kind"], "configuration")
 
     def test_wrong_archive_or_producer(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -214,6 +236,25 @@ class RuntimeTests(unittest.TestCase):
             return b"absent\n"
         return b""
 
+    def test_snapshot_uses_real_env_files_and_ignores_unrelated_team_env(self):
+        calls = []
+
+        def compose_and_inspect(args, **kwargs):
+            calls.append((args, kwargs))
+            if "ps" in args:
+                return b'{"Service":"api","ID":"api-old"}\n{"Service":"label_sync","ID":"worker-old"}\n'
+            return p.canonical([args[-1], OLD_IMAGE, "running", 0])
+
+        with patch.object(p, "run", side_effect=compose_and_inspect):
+            result = p.snapshot()
+        args, kwargs = calls[0]
+        self.assertEqual(args, p.COMPOSE + ["-f", "-", "ps", "--all", "--format", "json"])
+        self.assertEqual([args[index + 1] for index, value in enumerate(args) if value == "--env-file"],
+                         ["/opt/woona/shared/.env", "/opt/woona/shared/.env.label"])
+        self.assertEqual(kwargs["data"], b"services:\n  filebrowser:\n    env_file: !reset []\n"
+                                         b"  cloudbeaver:\n    env_file: !reset []\n")
+        self.assertEqual(set(result), set(p.SERVICES))
+
     def test_dry_run_never_loads_starts_or_writes(self):
         with patch.object(p, "snapshot", return_value=self.before), patch.object(p, "probe", return_value=self.observed), \
                 patch.object(p, "run", side_effect=self.command), patch.object(p.subprocess, "run") as process:
@@ -257,8 +298,8 @@ class RuntimeTests(unittest.TestCase):
             if apply:
                 process.assert_called_once()
                 self.assertEqual(result["image"], self.new_image)
-                replacement = next(json.loads(kwargs["data"]) for argv, kwargs in self.commands if "up" in argv)
-                self.assertEqual({role["image"] for role in replacement["services"].values()}, {self.new_image})
+                replacement = next(kwargs["data"].decode() for argv, kwargs in self.commands if "up" in argv)
+                self.assertEqual(replacement.count(f'image: "{self.new_image}"'), 2)
             else:
                 process.assert_not_called()
                 self.assertEqual(len(inspected), 2)
@@ -316,6 +357,10 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(any(set(args) & {"up", "down", "stop", "restart", "rm", "downgrade"}
                              for args, _ in self.commands))
 
+    def test_authenticated_smoke_uses_existing_me_endpoint(self):
+        self.assertIn("http://127.0.0.1:8080/v1/me", p.AUTH)
+        self.assertNotIn("/v1/accounts", p.AUTH)
+
     def test_apply_scoped_no_build_no_dependencies_direct_uvicorn_and_observe(self):
         with patch.object(p, "snapshot", side_effect=[self.before, self.before, self.after, self.after]), \
                 patch.object(p, "probe", return_value=self.observed), patch.object(p, "run", side_effect=self.command), \
@@ -329,10 +374,12 @@ class RuntimeTests(unittest.TestCase):
         for flag in ("--no-build", "--no-deps", "--pull", "never", "--wait-timeout", "--timeout"):
             self.assertIn(flag, args)
         self.assertEqual(args[-2:], list(p.SERVICES))
-        override = json.loads(kwargs["data"])
-        self.assertEqual(set(override["services"]), set(p.SERVICES))
-        self.assertEqual(override["services"]["api"]["entrypoint"], ["uvicorn"])
-        self.assertNotIn("alembic", kwargs["data"].decode())
+        override = kwargs["data"].decode()
+        self.assertTrue(override.startswith(p.compose_input().decode()))
+        self.assertIn('entrypoint: ["uvicorn"]', override)
+        self.assertIn('environment: {"WOONA_PROMOTION_SMOKE_TOKEN": "${WOONA_PROMOTION_SMOKE_TOKEN}"}', override)
+        self.assertIn("  label_sync:\n", override)
+        self.assertNotIn("alembic", override)
 
     def test_consumer_store_transition_uses_only_proven_manifest_lookup(self):
         self.payload["bridge"]["config"] = "sha256:" + "f" * 64
@@ -349,6 +396,24 @@ class RuntimeTests(unittest.TestCase):
                 patch.object(p.time, "monotonic", side_effect=[0, 31]):
             result = p.remote(self.payload, apply=True)
         self.assertEqual(result["consumer_kind"], "platform-manifest")
+
+    def test_consumer_store_transition_uses_proven_buildx_index_lookup(self):
+        self.payload["bridge"].update(config="sha256:" + "f" * 64,
+                                      manifest="sha256:" + "e" * 64,
+                                      producer=self.new_image, producer_kind="image-index")
+
+        def consumer(args, **kwargs):
+            if "inspect" in args and args[-1] in (self.payload["bridge"]["config"],
+                                                  self.payload["bridge"]["manifest"]):
+                raise p.Rejected("external command failed (output suppressed)")
+            return self.command(args, **kwargs)
+
+        with patch.object(p, "snapshot", side_effect=[self.before, self.before, self.after, self.after]), \
+                patch.object(p, "probe", return_value=self.observed), patch.object(p, "run", side_effect=consumer), \
+                patch.object(p.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                patch.object(p.time, "monotonic", side_effect=[0, 31]):
+            result = p.remote(self.payload, apply=True)
+        self.assertEqual(result["consumer_kind"], "image-index")
 
     def test_candidate_uid_source_or_schema_mismatch_stops_before_replacement(self):
         for key, wrong in (("uid", 0), ("source_id", OLD_SOURCE), ("schema_revision", "0010")):

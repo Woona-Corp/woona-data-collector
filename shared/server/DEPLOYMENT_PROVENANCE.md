@@ -178,14 +178,16 @@ chain. Without extracting into a host filesystem:
 2. Verify the OCI index's selected platform-manifest digest/size against that blob's
    actual bytes; verify the manifest's configuration digest/size against the actual
    configuration blob. The CI producer's observed ID must equal the corresponding
-   proven configuration **or** platform-manifest identity; derive and retain its
-   type, rather than assuming `.Id` always means configuration on every engine.
+   proven configuration, platform-manifest or supported Buildx image-index identity;
+   derive and retain its type, rather than assuming `.Id` always means configuration
+   on every engine.
    Check OS/architecture, ordered layers, descriptor sizes/hashes and configuration
    rootfs diff IDs. Compressed layers need correct compressed/diff-ID handling;
    do not apply an uncompressed-only proof to another format.
 3. Independently inspect the loaded consumer image. Its reported kind/value must
-   match the corresponding **proven** configuration or platform-manifest identity.
-   Retain original producer binding, archive checksum, identity-chain evidence and
+   match the corresponding **proven** configuration, platform-manifest or supported
+   Buildx image-index identity. Retain original producer binding, archive checksum,
+   identity-chain evidence and
    consumer observation separately. Do not edit the producer's recorded ID.
 4. Run the image's explicit no-migration verification entrypoint as UID10001 with
    no network, verify source bytes/schema/full source ID again, and run `compare`
@@ -315,8 +317,10 @@ The source CLI described above remains read-only and separate in responsibility.
 ### Owner setup and review (not performed by this implementation)
 
 Before using this workflow, the owner must configure GitHub's **production**
-environment with required reviewers (prevent self-review), main-only deployment
-branches, and protected main/reviewed workflows. Add environment secrets only:
+environment with required reviewers, main-only deployment branches, and protected
+main/reviewed workflows. In the documented single-maintainer setup the owner may
+be the sole reviewer with self-review permitted; no independent reviewer is then
+required. Add environment secrets only:
 
 - `SERVER_SSH_KEY`: dedicated authorized key for fixed `root@167.99.223.71`;
 - `SERVER_SSH_KNOWN_HOSTS`: independently verified pinned OpenSSH host-key entry
@@ -378,9 +382,12 @@ The three public Compose files on the host must match the reviewed plan hashes.
 Environment files stay on the host and are not exported, hashed or logged.
 
 The target is fixed: `/opt/woona/shared`, project-directory `shared`,
-`/opt/woona/.env`, and the three Compose files listed above. An unreviewed different
-stack must stop for code/plan review, not accept a dispatch-supplied host/path/SSH
-command. No production SSH was performed to discover or modify these settings.
+`/opt/woona/shared/.env`, `/opt/woona/shared/.env.label`, and the three Compose files
+listed above. An unreviewed different stack must stop for code/plan review, not accept
+a dispatch-supplied host/path/SSH command. API/worker-only Compose calls use a bounded
+stdin override with `env_file: !reset []` for filebrowser/cloudbeaver, so their unrelated
+`.env.team` is neither read nor required and those services are not replaced. A separate
+host rollout of those services still requires its own reviewed credentials/configuration.
 
 ### Dispatch and fail-closed behavior
 
@@ -402,14 +409,17 @@ then enforces the exact six exported filenames, strict JSON, manifest/binding
 comparison and archive checksum. It parses OCI without filesystem extraction:
 unique safe regular members, bounded files/counts, all content-addressed blobs,
 exactly one linux/amd64 platform, config/platform descriptors, ordered layers and
-uncompressed diff IDs. Raw and gzip OCI layers are supported. The optional Docker
-compatibility manifest must point to the same config/layers. Configuration and
-platform-manifest digests are retained as **different typed identities**; producer
-kind is established by its equality to a verified descriptor, not guessed from
-Docker's version. Index identities, legacy-only Docker archives, nested/multiple
-platforms, zstd, unsafe/duplicate/link/special/sparse members or unknown layouts
-stop. There is no operator checkbox to skip the archive bridge. A new supported
-format requires reviewed implementation and hermetic tests first.
+uncompressed diff IDs. A direct platform manifest and one Buildx index wrapper are
+supported; any additional wrapper entries must be unknown/unknown attestations
+linked to the selected image. Raw and gzip OCI layers are supported. The optional
+Docker compatibility manifest must point to the same config/layers. Configuration,
+platform-manifest and image-index digests are retained as **different typed
+identities**; producer kind is established by equality to a verified descriptor,
+not guessed from Docker's version. Legacy-only Docker archives, deeper nesting,
+multiple platforms, unrelated manifests, zstd, unsafe/duplicate/link/special/sparse
+members or unknown layouts stop. There is no operator checkbox to skip the archive
+bridge. A new supported format requires reviewed implementation and hermetic tests
+first.
 
 Preflight streams only trusted helper code and bounded public plan to pinned SSH.
 It checks reviewed Compose bytes, existing API/worker identities and public source,
@@ -438,7 +448,7 @@ Post-deploy gates repeatedly verify running source/manifest/UID, schema, readine
 API/worker stable container IDs, no worker/API restart, and unchanged other Compose
 container IDs throughout the 30–300 second reviewed observation window. Worker
 observation is process stability, **not proof of successful labeling of real data**.
-An authenticated status-only `/v1/accounts` smoke runs only if a real dedicated
+An authenticated status-only `/v1/me` smoke runs only if a real dedicated
 `WOONA_PROMOTION_SMOKE_TOKEN` is already configured inside the API container; it
 never falls back to an example/debug token or exports a response body. No token
 means explicit `not-configured`, not an authenticated-test claim. Do not configure

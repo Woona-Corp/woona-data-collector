@@ -29,9 +29,19 @@ SOURCE = re.compile(r"[0-9a-f]{40}\Z")
 LIMIT = 4 * 1024 * 1024
 MAX_ARCHIVE = 4 * 1024**3
 SERVICES = ("api", "label_sync")
-COMPOSE = ["docker", "compose", "--project-directory", ROOT, "--env-file", "/opt/woona/.env",
+COMPOSE = ["docker", "compose", "--project-directory", ROOT,
+           "--env-file", ROOT + "/.env", "--env-file", ROOT + "/.env.label",
            "-f", ROOT + "/compose.yaml", "-f", ROOT + "/compose.production.yaml",
            "-f", ROOT + "/compose.label.yaml"]
+
+
+def compose_input(services=None):
+    lines = ["services:\n", "  filebrowser:\n    env_file: !reset []\n",
+             "  cloudbeaver:\n    env_file: !reset []\n"]
+    for name, values in (services or {}).items():
+        lines.append(f"  {name}:\n")
+        lines.extend(f"    {key}: {json.dumps(value, ensure_ascii=True)}\n" for key, value in values.items())
+    return "".join(lines).encode()
 
 
 class Rejected(ValueError):
@@ -86,10 +96,10 @@ def safe_name(name):
 
 
 def image_binding(path, expected_archive, producer):
-    """Prove producer config -> OCI platform manifest -> consumer identity.
+    """Prove producer config/index -> OCI platform manifest -> consumer identity.
 
-    Never extract. Only a single linux/amd64 OCI image, raw or gzip OCI layers.
-    Docker legacy save, indexes of indexes, zstd and ambiguous platforms reject.
+    Never extract. Accept a direct linux/amd64 image or one Buildx index wrapper
+    with one image and linked unknown/unknown attestations. Layers may be raw/gzip.
     All blobs (including unused extras) must be content-addressed and intact.
     """
     require(DIGEST.fullmatch(expected_archive) and DIGEST.fullmatch(producer), "invalid image digest")
@@ -137,6 +147,25 @@ def image_binding(path, expected_archive, producer):
         require(index.get("schemaVersion") == 2 and len(index.get("manifests", [])) == 1,
                 "ambiguous OCI platform")
         descriptor = index["manifests"][0]
+        producer_index = None
+        if descriptor.get("mediaType") == "application/vnd.oci.image.index.v1+json":
+            nested = decode(raw(blob(descriptor)))
+            candidates = nested.get("manifests", [])
+            require(nested.get("schemaVersion") == 2 and isinstance(candidates, list) and candidates,
+                    "invalid Buildx image index")
+            images = [item for item in candidates if item.get("platform") == {"os": "linux", "architecture": "amd64"}]
+            require(len(images) == 1, "ambiguous OCI platform")
+            selected = images[0]
+            for item in candidates:
+                if item is selected:
+                    continue
+                annotations = item.get("annotations", {})
+                require(item.get("platform") == {"os": "unknown", "architecture": "unknown"} and
+                        annotations.get("vnd.docker.reference.type") == "attestation-manifest" and
+                        annotations.get("vnd.docker.reference.digest") == selected.get("digest"),
+                        "unrelated Buildx manifest")
+            producer_index = descriptor["digest"]
+            descriptor = selected
         require(descriptor.get("mediaType") == "application/vnd.oci.image.manifest.v1+json",
                 "unsupported platform manifest")
         manifest_digest = descriptor["digest"]
@@ -145,8 +174,11 @@ def image_binding(path, expected_archive, producer):
         require(manifest["config"].get("mediaType") == "application/vnd.oci.image.config.v1+json",
                 "unsupported config descriptor")
         config_digest = manifest["config"]["digest"]
-        require(producer in (config_digest, manifest_digest), "producer identity absent from archive chain")
-        producer_kind = "configuration" if producer == config_digest else "platform-manifest"
+        identities = {config_digest: "configuration", manifest_digest: "platform-manifest"}
+        if producer_index is not None:
+            identities[producer_index] = "image-index"
+        require(producer in identities, "producer identity absent from archive chain")
+        producer_kind = identities[producer]
         config = decode(raw(blob(manifest["config"])))
         require(config.get("os") == "linux" and config.get("architecture") == "amd64",
                 "unsupported consumer platform")
@@ -252,7 +284,7 @@ for p in ('live','ready'):
 '''
 # This reads only health/auth status, never response bodies; token stays in container.
 AUTH = '''import os,urllib.request
-r=urllib.request.Request('http://127.0.0.1:8080/v1/accounts',headers={'Authorization':'Bearer '+os.environ['WOONA_PROMOTION_SMOKE_TOKEN']})
+r=urllib.request.Request('http://127.0.0.1:8080/v1/me',headers={'Authorization':'Bearer '+os.environ['WOONA_PROMOTION_SMOKE_TOKEN']})
 assert urllib.request.urlopen(r,timeout=3).status==200
 '''
 
@@ -264,7 +296,7 @@ def inspect_container(cid):
 
 
 def snapshot():
-    ids = run(COMPOSE + ["ps", "--all", "--format", "json"])
+    ids = run(COMPOSE + ["-f", "-", "ps", "--all", "--format", "json"], data=compose_input())
     # Compose emits one object per line (older versions may emit an array).
     text = ids.decode().strip()
     rows = json.loads(text) if text.startswith("[") else [decode(line.encode()) for line in text.splitlines() if line]
@@ -336,25 +368,30 @@ def remote(payload, apply=False):
     require(loaded.returncode == 0, "consumer image load failed")
     bridge = payload["bridge"]
     image = None
-    # A legacy store indexes config IDs; containerd may index only platform IDs.
+    # Stores may index config, platform-manifest, or Buildx image-index IDs.
     # Inspect only identities independently proven by the archive, never a tag.
-    for lookup in (bridge["config"], bridge["manifest"]):
+    identities = {bridge["config"]: "configuration", bridge["manifest"]: "platform-manifest"}
+    if bridge.get("producer_kind") == "image-index":
+        identities[bridge["producer"]] = "image-index"
+    for lookup in identities:
         try:
             image = run(["docker", "image", "inspect", "--format", "{{.Id}}", lookup]).decode().strip()
         except Rejected:
             continue
-        require(image in (bridge["config"], bridge["manifest"]), "consumer identity not proven by archive")
+        require(image in identities, "consumer identity not proven by archive")
         break
     require(image is not None, "loaded consumer identity unavailable")
     observed = decode(run(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
                            "--entrypoint", "python", image, "-B", "-c", PROBE, payload["source"]]))
     require(observed == payload["observation"], "consumer tree/UID/schema mismatch")
     override = {"services": {
-        "api": {"image": image, "entrypoint": ["uvicorn"], "command": ["server.app:app", "--host", "0.0.0.0", "--port", "8080"]},  # nosec B104: container-only; reviewed Compose publishes loopback
+        "api": {"image": image, "entrypoint": ["uvicorn"], "command": ["server.app:app", "--host", "0.0.0.0", "--port", "8080"],  # nosec B104: container-only; reviewed Compose publishes loopback
+                "environment": {"WOONA_PROMOTION_SMOKE_TOKEN": "${WOONA_PROMOTION_SMOKE_TOKEN}"}},
         "label_sync": {"image": image, "entrypoint": ["python"], "command": ["-B", "-m", "server.label_sync"]}}}
     require(snapshot() == before, "runtime changed after preflight; separate review required")
     run(COMPOSE + ["-f", "-", "up", "-d", "--no-build", "--no-deps", "--pull", "never",
-                   "--wait", "--wait-timeout", "90", "--timeout", "30", *SERVICES], data=canonical(override), timeout=150)
+                   "--wait", "--wait-timeout", "90", "--timeout", "30", *SERVICES],
+        data=compose_input(override["services"]), timeout=150)
     # No automatic rollback. A failure stops clients; operator reviews current schema first.
     deadline = time.monotonic() + plan["observation_seconds"]
     after = snapshot()
@@ -380,7 +417,7 @@ def remote(payload, apply=False):
     if auth == b"configured":
         run(["docker", "exec", current["api"][0], "python", "-B", "-c", AUTH])
     return {"status": "applied-observed", "source": payload["source"], "image": image,
-            "consumer_kind": "configuration" if image == bridge["config"] else "platform-manifest",
+            "consumer_kind": identities[image],
             "schema": plan["schema_revision"], "worker": "running-stable-not-functional-proof",
             "authenticated_smoke": "passed" if auth == b"configured" else "not-configured",
             "unrelated_container_ids": "unchanged", "rollback": "not-exercised-no-automatic-action"}
