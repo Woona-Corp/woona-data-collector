@@ -50,6 +50,11 @@ import com.example.myapplication.feature.device.DeviceOverviewScreen
 import com.example.myapplication.feature.device.DeviceChartsScreen
 import com.example.myapplication.feature.device.DeviceSettingsScreen
 import com.example.myapplication.feature.device.DeviceUiState
+import com.example.myapplication.feature.device.V2StorageScreen
+import com.example.myapplication.feature.device.V2StorageUiState
+import com.example.myapplication.feature.device.V2SdCaptureUiState
+import com.example.myapplication.feature.device.V2StorageActions
+import com.example.myapplication.protocol.WoonaV2TimeSync
 import com.example.myapplication.feature.device.ExportPhase
 import com.example.myapplication.localization.AppLanguage
 import com.example.myapplication.localization.appStringResource
@@ -97,10 +102,23 @@ fun DeviceAppShell(
     onDisconnect: () -> Unit,
     onV2Discovery: () -> Unit = {},
     onV2PreviewConnect: (String) -> Unit = {},
+    onV2SdConnect: (String) -> Unit = {},
     onV2PreviewScan: () -> Unit = {},
     onV2StreamToggle: (Int) -> Unit = {},
     onV2LiveStart: () -> Unit = {},
     onV2LiveStop: () -> Unit = {},
+    v2StorageState: V2StorageUiState = V2StorageUiState(),
+    onV2StorageRefresh: () -> Unit = {},
+    onV2StorageDownload: (Long) -> Unit = {},
+    onV2StorageStop: () -> Unit = {},
+    timeSyncStatus: WoonaV2TimeSync.Diagnostics = WoonaV2TimeSync.Diagnostics(),
+    onV2TimeSync: () -> Unit = {},
+    sdCapture: V2SdCaptureUiState = V2SdCaptureUiState(),
+    sdMode: Boolean = false,
+    onV2SdStart: () -> Unit = {},
+    onV2SdStop: () -> Unit = {},
+    onV2SdDuration: (Int) -> Unit = {},
+    onV2SdVideo: (Boolean) -> Unit = {},
     onSensorSelect: (Int) -> Unit,
     onChannelSelect: (Int) -> Unit,
     onChartWindowSelect: (ChartWindowPreset) -> Unit,
@@ -132,6 +150,7 @@ fun DeviceAppShell(
     }
     var isExportSheetVisible by rememberSaveable { mutableStateOf(false) }
     var showSessionCharts by rememberSaveable { mutableStateOf(false) }
+    var showSessionStorage by rememberSaveable { mutableStateOf(false) }
     val selectedDestination = AppDestination.entries.firstOrNull { it.name == selectedDestinationName } ?: AppDestination.ANIMALS
     val canExportAnyFile = (canShareAllFiles || canSharePacketFile || canShareCsvFile || canShareRawFile || canShareLogFile) && uiState.exportPhase == null
 
@@ -197,39 +216,101 @@ fun DeviceAppShell(
                     }
                     AppDestination.SESSION -> Column(modifier = Modifier.fillMaxSize()) {
                         Row(modifier = Modifier.padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(selected = !showSessionCharts, onClick = { showSessionCharts = false }, label = { Text(appStringResource(R.string.nav_session)) }, modifier = Modifier.testTag("session.summary"))
-                            FilterChip(selected = showSessionCharts, onClick = { showSessionCharts = true }, label = { Text(appStringResource(R.string.nav_charts)) }, modifier = Modifier.testTag("session.charts"))
+                            FilterChip(
+                                selected = !showSessionCharts && !showSessionStorage,
+                                onClick = { showSessionCharts = false; showSessionStorage = false },
+                                label = { Text(appStringResource(R.string.nav_session)) },
+                                modifier = Modifier.testTag("session.summary"),
+                            )
+                            FilterChip(
+                                selected = showSessionCharts && !showSessionStorage,
+                                onClick = { showSessionCharts = true; showSessionStorage = false },
+                                label = { Text(appStringResource(R.string.nav_charts)) },
+                                modifier = Modifier.testTag("session.charts"),
+                            )
+                            FilterChip(
+                                selected = showSessionStorage,
+                                onClick = { showSessionStorage = true; showSessionCharts = false },
+                                label = { Text(if (selectedLanguage == AppLanguage.RUSSIAN) "SD-карта" else "SD card") },
+                                modifier = Modifier.testTag("session.storage"),
+                            )
                         }
                         Box(modifier = Modifier.weight(1f)) {
-                        if (!showSessionCharts) DeviceOverviewScreen(
-                            uiState = uiState.copy(errorMessage = null),
-                            onStartScan = onStartScan,
-                            onConnect = onConnect,
-                            onDisconnect = onDisconnect,
-                            onV2Discovery = onV2Discovery,
-                            onV2PreviewConnect = onV2PreviewConnect,
-                            onV2PreviewScan = onV2PreviewScan,
-                            onV2StreamToggle = onV2StreamToggle,
-                            onV2LiveStart = onV2LiveStart,
-                            onV2LiveStop = onV2LiveStop,
-                            showReplayAction = showReplayAction,
-                            onReplayRequest = onReplayRequest,
-                            profileContent = { overviewProfileContent(ProfileScreenSection.SESSION) },
-                        ) else DeviceChartsScreen(
-                        uiState = uiState.copy(errorMessage = null),
-                        onSensorSelect = onSensorSelect,
-                        onChannelSelect = onChannelSelect,
-                        onChartWindowSelect = onChartWindowSelect,
-                        onFollowLiveChange = onFollowLiveChange,
-                        onChartPanLeft = onChartPanLeft,
-                        onChartPanRight = onChartPanRight,
-                        onChartZoomIn = onChartZoomIn,
-                        onChartZoomOut = onChartZoomOut,
-                        onChartZoomReset = onChartZoomReset,
-                        onChartPanGesture = onChartPanGesture,
-                        onChartZoomGesture = onChartZoomGesture,
-                        onChartFullscreenChange = onChartFullscreenChange,
-                    )
+                            if (showSessionStorage) {
+                                V2StorageScreen(
+                                    state = V2StorageUiState(
+                                        connected = uiState.isConnected,
+                                        v2Ready = uiState.v2Ready,
+                                        storageSupported = (uiState.v2Capabilities and
+                                            ((1L shl 7) or (1L shl 8))) ==
+                                            ((1L shl 7) or (1L shl 8)),
+                                        busy = uiState.v2DeviceSessionMode != 0 ||
+                                            uiState.v2LiveRunning || v2StorageState.busy,
+                                        sessions = v2StorageState.sessions,
+                                        localSessions = v2StorageState.localSessions,
+                                        downloadingSession = v2StorageState.downloadingSession,
+                                        savedRecords = v2StorageState.savedRecords,
+                                        totalRecords = v2StorageState.totalRecords,
+                                        completed = v2StorageState.completed,
+                                        error = v2StorageState.error,
+                                    ),
+                                    language = selectedLanguage,
+                                    actions = V2StorageActions(
+                                        refresh = onV2StorageRefresh,
+                                        startOnDevice = if (sdMode) onV2SdStart else null,
+                                        stopOnDevice = onV2SdStop,
+                                        durationChanged = onV2SdDuration,
+                                        videoChanged = onV2SdVideo,
+                                        download = onV2StorageDownload,
+                                        stopTransfer = onV2StorageStop,
+                                    ),
+                                    timeSync = timeSyncStatus,
+                                    timeSyncSupported = (uiState.v2Capabilities and
+                                        (1L shl WoonaV2TimeSync.CAPABILITY_BIT)) != 0L,
+                                    onTimeSync = onV2TimeSync,
+                                    sdCapture = sdCapture,
+                                )
+                            } else if (!showSessionCharts) {
+                                DeviceOverviewScreen(
+                                    uiState = uiState.copy(errorMessage = null),
+                                    onStartScan = onStartScan,
+                                    onConnect = onConnect,
+                                    onDisconnect = onDisconnect,
+                                    onV2Discovery = onV2Discovery,
+                                    onV2PreviewConnect = onV2PreviewConnect,
+                                    onV2SdConnect = onV2SdConnect,
+                                    onV2PreviewScan = onV2PreviewScan,
+                                    onV2StreamToggle = onV2StreamToggle,
+                                    onV2LiveStart = onV2LiveStart,
+                                    onV2LiveStop = onV2LiveStop,
+                                    sdMode = sdMode,
+                                    sdCapture = sdCapture,
+                                    onV2SdStart = onV2SdStart,
+                                    onV2SdStop = onV2SdStop,
+                                    onV2SdDuration = onV2SdDuration,
+                                    onV2SdVideo = onV2SdVideo,
+                                    onV2StorageDownload = onV2StorageDownload,
+                                    showReplayAction = showReplayAction,
+                                    onReplayRequest = onReplayRequest,
+                                    profileContent = { overviewProfileContent(ProfileScreenSection.SESSION) },
+                                )
+                            } else {
+                                DeviceChartsScreen(
+                                    uiState = uiState.copy(errorMessage = null),
+                                    onSensorSelect = onSensorSelect,
+                                    onChannelSelect = onChannelSelect,
+                                    onChartWindowSelect = onChartWindowSelect,
+                                    onFollowLiveChange = onFollowLiveChange,
+                                    onChartPanLeft = onChartPanLeft,
+                                    onChartPanRight = onChartPanRight,
+                                    onChartZoomIn = onChartZoomIn,
+                                    onChartZoomOut = onChartZoomOut,
+                                    onChartZoomReset = onChartZoomReset,
+                                    onChartPanGesture = onChartPanGesture,
+                                    onChartZoomGesture = onChartZoomGesture,
+                                    onChartFullscreenChange = onChartFullscreenChange,
+                                )
+                            }
                         }
                     }
 

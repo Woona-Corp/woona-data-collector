@@ -71,7 +71,9 @@ fun ServerSyncSettingsCard(
                 Text(if (state.restoring) text("Restoring…", "Восстановление…") else text("Restore from server", "Восстановить с сервера"))
             }
             ServerStorageSection(state.storage, state.isConfigured, language, onStorageCheck)
-            val details = listOfNotNull(state.connectionError, state.lastErrorMessage, state.operationMessage,
+            val details = listOfNotNull(state.connectionError, state.lastErrorMessage?.let { reason ->
+                state.lastErrorItem?.let { "$it: $reason" } ?: reason
+            }, state.operationMessage,
                 text("Background jobs: ${state.workersRunning} running, ${state.workersQueued} queued", "Фоновые задачи: ${state.workersRunning} выполняются, ${state.workersQueued} ожидают")).joinToString("\n\n")
             SyncDetails(text("Details", "Подробности"), details)
         }

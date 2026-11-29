@@ -21,6 +21,7 @@ class WoonaV2LiveSession(private val streams: V2Streams) {
             val block: V2LiveData,
             val descriptor: V2Stream,
             val sequenceGap: Boolean,
+            val missingStreamBlocks: Long = 0,
         ) : Event
         data class Stopped(val sessionId: Long) : Event
         data class Failure(val reason: String) : Event
@@ -40,6 +41,15 @@ class WoonaV2LiveSession(private val streams: V2Streams) {
     private val lastStreamSequence = mutableMapOf<Int, Long>()
     private var lastFrameSequence: Long? = null
     private var pendingWireGap = false
+
+    /** Reserves IDs for a STORAGE command on the same negotiated V2 connection. */
+    fun reserveExternalCommandIds(): Pair<Long, Long> {
+        check(phase == Phase.IDLE || phase == Phase.STOPPED) { "LIVE is active" }
+        check(nextRequestId <= U32_MAX && nextSequence <= U32_MAX) {
+            "Reconnect before V2 command ID rollover"
+        }
+        return Pair(nextSequence++, nextRequestId++)
+    }
 
     fun start(streamMask: Long): Event.Transmit {
         require(phase == Phase.IDLE || phase == Phase.STOPPED) { "Cannot start LIVE in $phase" }
@@ -167,7 +177,7 @@ class WoonaV2LiveSession(private val streams: V2Streams) {
         lastStreamSequence[data.streamId] = data.streamSequence
         val gap = (delta != null && delta > 1) || pendingWireGap
         pendingWireGap = false
-        return Event.Samples(frame.sequence, data, descriptor, gap)
+        return Event.Samples(frame.sequence, data, descriptor, gap, (delta ?: 1L) - 1L)
     }
 
     private fun command(type: Int, payload: ByteArray): Event.Transmit {

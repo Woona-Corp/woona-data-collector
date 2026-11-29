@@ -148,6 +148,12 @@ class BatchingPacketCaptureController(
         receivedAtMonotonicNs: Long,
     ): PacketSubmitResult = delegate.submit(packetFragment, receivedAtMillis, receivedAtMonotonicNs)
 
+    override fun submitV2Canonical(
+        packet: ByteArray,
+        receivedAtMillis: Long,
+        receivedAtMonotonicNs: Long,
+    ): PacketSubmitResult = delegate.submitV2Canonical(packet, receivedAtMillis, receivedAtMonotonicNs)
+
     override fun recordDiagnosticEvent(type: PacketDiagnosticType, message: String) {
         delegate.recordDiagnosticEvent(type, message)
     }

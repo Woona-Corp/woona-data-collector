@@ -80,6 +80,15 @@ interface PacketCaptureController : AutoCloseable {
         receivedAtMillis: Long,
         receivedAtMonotonicNs: Long,
     ): PacketSubmitResult = submit(packetFragment)
+    /** V2 LIVE packets are already CRC/structure validated before canonicalization.
+     * They still pass PacketValidator and the durable queue, but bypass the legacy
+     * single-clock PacketSequenceGuard because independent V2 streams may have
+     * interleaved device timestamps. Counter gaps are still tracked. */
+    fun submitV2Canonical(
+        packet: ByteArray,
+        receivedAtMillis: Long,
+        receivedAtMonotonicNs: Long,
+    ): PacketSubmitResult = submit(packet, receivedAtMillis, receivedAtMonotonicNs)
     fun recordDiagnosticEvent(type: PacketDiagnosticType, message: String)
     fun stopCapture()
     /** Count of fragments refused due to queue overflow in the current capture. */
@@ -217,7 +226,15 @@ class PacketCaptureProcessor(
                         Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE)
                         temporary = null
                         // A synced file alone does not make the rename durable.
-                        FileChannel.open(dir, StandardOpenOption.READ).use { it.force(true) }
+                        try {
+                            FileChannel.open(dir, StandardOpenOption.READ).use { it.force(true) }
+                        } catch (error: java.nio.file.AccessDeniedException) {
+                            // Windows does not allow opening a directory as a file channel.
+                            // The atomic move above has already published the recovery file.
+                            if (!System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)) {
+                                throw error
+                            }
+                        }
                         val file = destination.toFile()
                         recoveryFile = file
                         unflushedFragments.clear()
@@ -255,6 +272,29 @@ class PacketCaptureProcessor(
         packetFragment: ByteArray,
         receivedAtMillis: Long,
         receivedAtMonotonicNs: Long,
+    ): PacketSubmitResult = enqueueFragment(
+        packetFragment = packetFragment,
+        receivedAtMillis = receivedAtMillis,
+        receivedAtMonotonicNs = receivedAtMonotonicNs,
+        v2Canonical = false,
+    )
+
+    override fun submitV2Canonical(
+        packet: ByteArray,
+        receivedAtMillis: Long,
+        receivedAtMonotonicNs: Long,
+    ): PacketSubmitResult = enqueueFragment(
+        packetFragment = packet,
+        receivedAtMillis = receivedAtMillis,
+        receivedAtMonotonicNs = receivedAtMonotonicNs,
+        v2Canonical = true,
+    )
+
+    private fun enqueueFragment(
+        packetFragment: ByteArray,
+        receivedAtMillis: Long,
+        receivedAtMonotonicNs: Long,
+        v2Canonical: Boolean,
     ): PacketSubmitResult {
         if (packetFragment.isEmpty()) return PacketSubmitResult.ACCEPTED
         if (packetFragment.size > MAX_UNFLUSHED_BYTES) return PacketSubmitResult.REJECTED
@@ -270,6 +310,7 @@ class PacketCaptureProcessor(
                         bytes = copiedFragment,
                         receivedAtMillis = receivedAtMillis,
                         receivedAtMonotonicNs = receivedAtMonotonicNs,
+                        v2Canonical = v2Canonical,
                     ),
                 )
             ) {
@@ -631,10 +672,11 @@ class PacketCaptureProcessor(
                     is PacketAssemblyResult.Completed -> {
                         when (val validation = packetValidator.validate(packet.packet.bytes)) {
                             is PacketValidationResult.Accepted -> {
-                                val sequenceDecision = packetSequenceGuard.evaluate(
-                                    validation.packet.counter, validation.packet.timerMillis,
-                                )
-                                if (!sequenceDecision.accepted) {
+                                val sequenceDecision = if (fragment.v2Canonical) null else
+                                    packetSequenceGuard.evaluate(
+                                        validation.packet.counter, validation.packet.timerMillis,
+                                    )
+                                if (sequenceDecision != null && !sequenceDecision.accepted) {
                                     val timerRegressionMessage = when (sequenceDecision.issue) {
                                         PacketSequenceIssue.TIMER_REGRESSION -> appTextResolver.getString(R.string.packet_timer_regressed)
                                         else -> "Packet counter/timer discontinuity; header quarantined, raw data preserved"
@@ -670,7 +712,8 @@ class PacketCaptureProcessor(
                                     packetBytes = validation.packet.bytes.size,
                                 )
 
-                                val previousTimerMillis = if (lastAcceptedTimerMillis == UNINITIALIZED_TIMER_MILLIS) {
+                                val previousTimerMillis = if (fragment.v2Canonical ||
+                                    lastAcceptedTimerMillis == UNINITIALIZED_TIMER_MILLIS) {
                                     null
                                 } else {
                                     lastAcceptedTimerMillis
@@ -680,16 +723,18 @@ class PacketCaptureProcessor(
                                     fragment.receivedAtMonotonicNs,
                                     validation.packet.timerMillis,
                                 )
-                                lastAcceptedTimerMillis = validation.packet.timerMillis
-                                packetSequenceGuard.accept(validation.packet.counter, validation.packet.timerMillis)
+                                if (!fragment.v2Canonical) {
+                                    lastAcceptedTimerMillis = validation.packet.timerMillis
+                                    packetSequenceGuard.accept(validation.packet.counter, validation.packet.timerMillis)
+                                }
                                 val recordResult = packetStats.record(
                                     validation.packet.counter,
-                                    confirmedDiscontinuity = sequenceDecision.confirmedDiscontinuity,
+                                    confirmedDiscontinuity = sequenceDecision?.confirmedDiscontinuity == true,
                                 )
                                 val continuityMessage = when {
                                     recordResult.lossCountUnknown -> "Counter continuity unknown; packet loss cannot be measured across this reset/discontinuity"
-                                    sequenceDecision.confirmedDiscontinuity -> "Counter/timer discontinuity confirmed by consecutive packets; new clock segment, raw data preserved"
-                                    sequenceDecision.rolledOver -> "Unsigned 32-bit counter/timer rollover; new clock segment"
+                                    sequenceDecision?.confirmedDiscontinuity == true -> "Counter/timer discontinuity confirmed by consecutive packets; new clock segment, raw data preserved"
+                                    sequenceDecision?.rolledOver == true -> "Unsigned 32-bit counter/timer rollover; new clock segment"
                                     else -> null
                                 }
                                 if (continuityMessage != null) {
@@ -710,12 +755,18 @@ class PacketCaptureProcessor(
                                     message = buildAcceptedPacketMessage(validation.packet),
                                 )
 
+                                val startsNewSegment = recordResult.gapCount > 0 ||
+                                    sequenceDecision?.startsNewSegment == true
                                 updates += createStatsUpdateLocked(
-                                    chartSamplesByStream = buildChartSamplesByStream(
-                                        packet = validation.packet,
-                                        previousTimerMillis = if (recordResult.gapCount > 0 || sequenceDecision.startsNewSegment) null else previousTimerMillis,
-                                        startsNewSegment = recordResult.gapCount > 0 || sequenceDecision.startsNewSegment,
-                                    ),
+                                    // V2 charts are fed from the decoded V2 event path, where
+                                    // each stream keeps its own timestamp domain. Do not duplicate
+                                    // them through the legacy global-timer chart builder.
+                                    chartSamplesByStream = if (fragment.v2Canonical) emptyMap() else
+                                        buildChartSamplesByStream(
+                                            packet = validation.packet,
+                                            previousTimerMillis = if (startsNewSegment) null else previousTimerMillis,
+                                            startsNewSegment = startsNewSegment,
+                                        ),
                                     lastPacketIssue = continuityMessage,
                                     rejectionBreakdown = buildRejectionBreakdown(),
                                     diagnosticEvents = diagnosticEvents,
@@ -1067,5 +1118,6 @@ class PacketCaptureProcessor(
         val bytes: ByteArray,
         val receivedAtMillis: Long,
         val receivedAtMonotonicNs: Long,
+        val v2Canonical: Boolean = false,
     )
 }

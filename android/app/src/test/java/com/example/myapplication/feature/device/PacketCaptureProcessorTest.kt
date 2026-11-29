@@ -17,6 +17,38 @@ import java.util.concurrent.TimeUnit
 
 class PacketCaptureProcessorTest {
     @Test
+    fun canonicalPacketsPreservePerStreamTimeAndStillRejectMalformedBlocks() {
+        val directory = Files.createTempDirectory("canonical-capture").toFile()
+        val updates = mutableListOf<PacketProcessingUpdate>()
+        val times = mutableListOf<Long>()
+        val processor = PacketCaptureProcessor(
+            packetFileStore = BlePacketFileStore(directory),
+            rawFragmentFileStore = BleRawFragmentFileStore(directory),
+            diagnosticLogFileStore = BleDiagnosticLogFileStore(directory),
+            onPacketProcessed = updates::add,
+            onAcceptedPacketTimestamp = { _, _, deviceTimer -> times += deviceTimer },
+            onError = { message, throwable -> throw AssertionError(message, throwable) },
+        )
+        try {
+            val first = validPacket(counter = 10, timerMillis = 80)
+            val second = validPacket(counter = 12, timerMillis = 60)
+            for (packet in listOf(first, second, invalidPacket(counter = 13, timerMillis = 90))) {
+                assertEquals(PacketSubmitResult.ACCEPTED, processor.submitV2Canonical(packet, 1000, 2000))
+            }
+            assertTrue(processor.finishCapture(2_000))
+            assertEquals(listOf(80L, 60L), times)
+            assertEquals(2L, updates.last().packetsReceived.toLong())
+            assertEquals(1L, updates.last().packetsLost.toLong())
+            assertEquals(1L, updates.last().packetsRejected.toLong())
+            assertTrue(updates.all { it.chartSamplesByStream.isEmpty() })
+            assertArrayEquals(first + second, requireNotNull(processor.currentPacketFile()).readBytes())
+        } finally {
+            processor.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun finishCapture_freezesSessionDiagnosticsButPreservesLaterTransportEvents() {
         val directory = Files.createTempDirectory("packet-processor-final-diagnostics").toFile()
         val session = File(directory, "session")

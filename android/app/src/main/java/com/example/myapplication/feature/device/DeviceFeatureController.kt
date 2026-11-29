@@ -1,6 +1,8 @@
 package com.example.myapplication.feature.device
 
 import android.content.Context
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import android.content.Intent
 import android.os.SystemClock
 import android.util.Log
@@ -17,6 +19,8 @@ import com.example.myapplication.data.CaptureSyncMetadata
 import com.example.myapplication.data.Recording
 import com.example.myapplication.data.RecordingSource
 import com.example.myapplication.data.RecordingStatus
+import com.example.myapplication.data.SessionQuestionnaire
+import com.example.myapplication.data.validate
 import com.example.myapplication.data.SyncClockAnchor
 import com.example.myapplication.data.VideoSyncMetadata
 import com.example.myapplication.data.WoonaDatabase
@@ -25,6 +29,16 @@ import com.example.myapplication.data.monotonicOffsetNs
 import com.example.myapplication.data.toJson
 import com.example.myapplication.localization.EnglishTextResolver
 import com.example.myapplication.localization.TextResolver
+import com.example.myapplication.protocol.V2Frame
+import com.example.myapplication.protocol.V2LiveCanonicalizer
+import com.example.myapplication.protocol.WoonaV2LiveSession
+import com.example.myapplication.protocol.WoonaV2StorageCodec
+import com.example.myapplication.protocol.WoonaV2StorageDiagnostics
+import com.example.myapplication.protocol.WoonaV2TimeSync
+import com.example.myapplication.storage.V2StoredRecordStore
+import com.example.myapplication.storage.V2StorageTransferCoordinator
+import com.example.myapplication.storage.V2SdSessionMedia
+import com.example.myapplication.storage.V2SdRecordingImporter
 import com.example.myapplication.protocol.ConnectionQuality
 import com.example.myapplication.protocol.ConnectionQualitySnapshot
 import com.example.myapplication.protocol.ConnectionQualityTracker
@@ -64,6 +78,7 @@ class DeviceFeatureController(
     private val runOnUiThread: (() -> Unit) -> Unit = { action -> action() },
     private val woonaDatabase: WoonaDatabase? = null,
     private val snapshotDirectory: File? = null,
+    private val v2StorageRootDir: File? = null,
     private val onRecordingChanged: () -> Unit = {},
     private val videoRecorder: AndroidVideoRecorder? = null,
     private val polarSessionManager: PolarSessionManager? = null,
@@ -75,6 +90,495 @@ class DeviceFeatureController(
     private val onRecoveryRetryNeeded: () -> Unit = {},
     onCaptureLifecycleChanged: (Boolean) -> Unit = {},
 ) : AutoCloseable {
+    // Storage commands, decoded records and fsync share the same serialized IO worker.
+    private val v2StorageWorker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "v2-storage-io").apply { isDaemon = true }
+    }
+    private val v2StorageEpoch = AtomicLong(0L)
+    @Volatile private var v2StorageAddress: String? = null
+    private var v2StorageCoordinator: V2StorageTransferCoordinator? = null
+    private var v2StorageStateValue by androidx.compose.runtime.mutableStateOf(V2StorageUiState())
+    val v2StorageState: V2StorageUiState get() = v2StorageStateValue
+    private var v2TimeSyncValue by androidx.compose.runtime.mutableStateOf(WoonaV2TimeSync.Diagnostics())
+    val v2TimeSyncState: WoonaV2TimeSync.Diagnostics get() = v2TimeSyncValue
+    // WOONA_STAGE5_V2_LIVE_DURABLE
+    @Volatile private var v2LiveDurable = false
+    private var v2LiveAutoSyncPending = false
+    @Volatile private var v2LiveClockSample: WoonaV2TimeSync.Sample? = null
+    @Volatile private var v2LiveClockWallAnchorMs = 0L
+    @Volatile private var v2LiveClockPhoneAnchorNs = 0L
+    @Volatile private var v2LiveStopAckReceived = false
+    private var v2LiveStopOutcome: CompletableFuture<Unit>? = null
+    private val v2LiveCanonicalCounter = AtomicLong()
+    private var v2SdCaptureValue by androidx.compose.runtime.mutableStateOf(V2SdCaptureUiState())
+    val v2SdCaptureState: V2SdCaptureUiState get() = v2SdCaptureValue
+    private var sdChosenInConnectionDialog by androidx.compose.runtime.mutableStateOf(false)
+    val v2SdModeSelected: Boolean get() = sdChosenInConnectionDialog
+    val v2SdVideoUiState: VideoCaptureState
+        get() {
+            val sd = v2SdCaptureValue
+            if (!sdChosenInConnectionDialog || !sd.videoEnabled) return VideoCaptureState.IDLE
+            if (sd.phase == "stopping" || sd.phase == "finalizing") return VideoCaptureState.STOPPING
+            if (!sd.running) return VideoCaptureState.IDLE
+            val status = sd.videoStatus.lowercase()
+            return when {
+                status.contains("failed") || status.contains("unavailable") || status.contains("error") ->
+                    VideoCaptureState.DEGRADED
+                status.contains("starting video") -> VideoCaptureState.STARTING
+                else -> VideoCaptureState.RECORDING
+            }
+        }
+    private var v2SdProfileId: String? = null
+    private var v2SdQuestionnaire: SessionQuestionnaire? = null
+    fun onV2SdQuestionnaireSelected(profileId: String, questionnaire: SessionQuestionnaire) {
+        require(profileId.isNotBlank())
+        require(questionnaire.validate().isValid) { "Session questionnaire is incomplete" }
+        if (!v2SdCaptureValue.running && !v2SdCaptureValue.busy) {
+            v2SdProfileId = profileId
+            v2SdQuestionnaire = questionnaire
+            sdState(v2SdCaptureValue.copy(videoEnabled = questionnaire.videoRequested, error = null))
+        }
+    }
+    private var sdTickStartNs: Long? = null
+    private val sdTick = object : Runnable {
+        override fun run() {
+            val start = sdTickStartNs ?: return
+            if (!v2SdCaptureValue.running) return
+            val elapsed = ((monotonicNanosProvider()-start).coerceAtLeast(0L)/1_000_000_000L)
+            val requested = v2SdCaptureValue.durationSeconds.toLong()
+            if (elapsed >= requested) {
+                v2SdCaptureValue = v2SdCaptureValue.copy(elapsedSeconds = requested)
+                // Device also has its own finite duration. This request obtains
+                // the STOP acknowledgement and closes Android video/metadata.
+                onV2SdStopRequested()
+                // A full GATT queue at the exact deadline is transient. Retry
+                // until the BLE layer accepts the idempotent STOP request.
+                if (v2SdCaptureValue.running && !v2SdCaptureValue.busy) {
+                    schedule(this, 250L)
+                }
+                return
+            }
+            v2SdCaptureValue = v2SdCaptureValue.copy(elapsedSeconds = elapsed)
+            schedule(this, 250L)
+        }
+    }
+    private fun stopSdTick() { cancel(sdTick); sdTickStartNs = null }
+    private fun startSdTick() {
+        stopSdTick()
+        sdTickStartNs = monotonicNanosProvider()
+        schedule(sdTick, 0L)
+    }
+    private var sdAutoSyncPending = false
+    private var sdSyncAnchor: WoonaV2TimeSync.Sample? = null
+    private var sdMedia: V2SdSessionMedia? = null
+    private var sdDiagnosticBefore: WoonaV2StorageDiagnostics.Capture? = null
+    private var sdSessionGeneration = 0L
+    private var sdFinishing = false
+    private fun sdState(state: V2SdCaptureUiState) { v2SdCaptureValue = state }
+
+    fun onV2SdDurationChanged(seconds: Int) {
+        if (!v2SdCaptureValue.busy && !v2SdCaptureValue.running)
+            sdState(v2SdCaptureValue.copy(durationSeconds = seconds.coerceIn(60, 10_800)))
+    }
+    fun onV2SdVideoChanged(enabled: Boolean) {
+        if (!v2SdCaptureValue.busy && !v2SdCaptureValue.running)
+            sdState(v2SdCaptureValue.copy(videoEnabled = enabled))
+    }
+
+    fun onV2SdStartRequested() {
+        val current = v2SdCaptureValue
+        if (closeRequested || isDeviceOperationActive() || !sdChosenInConnectionDialog) return
+        if (v2SdProfileId == null || v2SdQuestionnaire == null) {
+            sdState(current.copy(phase = "failed", error = "Заполните анкету сессии перед SD-записью"))
+            return
+        }
+        if ((uiState.v2SelectedStreamMask and uiState.v2StreamMask) == 0L ||
+            !canUseV2Storage() ||
+            (uiState.v2Capabilities and (1L shl WoonaV2TimeSync.CAPABILITY_BIT)) == 0L) {
+            sdState(current.copy(phase = "failed", error = "V2 SD requires idle BLE, SD and TIME_SYNC"))
+            return
+        }
+        sdAutoSyncPending = true
+        sdSyncAnchor = null
+        sdDiagnosticBefore = null
+        sdState(current.copy(phase = "syncing", busy = true, elapsedSeconds = 0L, error = null, sessionSequence = null,
+            videoStatus = "Synchronizing MCU and Android clocks"))
+        if (!bleSessionController.beginV2TimeSync()) {
+            sdAutoSyncPending = false
+            sdState(current.copy(phase = "failed", error = "Unable to start TIME_SYNC"))
+        }
+    }
+
+    fun onV2SdStopRequested() {
+        if (!v2SdCaptureValue.running || v2SdCaptureValue.busy) return
+        if (bleSessionController.stopV2SdCapture()) {
+            sdState(v2SdCaptureValue.copy(phase = "stopping", busy = true))
+        } else sdState(v2SdCaptureValue.copy(error = "Unable to send SD STOP"))
+    }
+
+    /** This is a test capture, separate from legacy recording history. */
+    fun onV2SdDiagnosticBefore(capture: WoonaV2StorageDiagnostics.Capture) {
+        sdDiagnosticBefore = capture
+    }
+
+    fun onV2SdCaptureStarted(id: Long, seq: Long, mask: Long, durationSeconds: Int) {
+        if (!v2PreviewConnection || sdSyncAnchor == null || !sdAutoSyncPending) return
+        sdAutoSyncPending = false
+        val root = v2StorageRootDir ?: return
+        val address = v2StorageAddress ?: return
+        val sample = sdSyncAnchor ?: return
+        val videoEnabled = v2SdCaptureValue.videoEnabled
+        val media = try {
+            val questionnaire = requireNotNull(v2SdQuestionnaire)
+            require(videoEnabled == questionnaire.videoRequested) { "SD video choice differs from questionnaire" }
+            val profile = requireNotNull(woonaDatabase?.profile(requireNotNull(v2SdProfileId)))
+            V2SdSessionMedia(root, address, seq, id, mask, durationSeconds, sample,
+                monotonicNanosProvider(), wallClockMillisProvider(), profile.id,
+                questionnaire, profile.profileVersionId).also { it.writeStarted() }
+        } catch (error: Exception) {
+            sdState(v2SdCaptureValue.copy(phase = "failed", busy = false, running = true,
+                error = "SD started, but metadata persistence FAILED: ${error.message}. Stop manually"))
+            return
+        }
+        val generation = ++sdSessionGeneration
+        sdFinishing = false
+        sdMedia = media
+        val diagnosticBefore = sdDiagnosticBefore ?: WoonaV2StorageDiagnostics.Capture(
+            capturedAtEpochMs = wallClockMillisProvider(),
+            diagnosticStatusSupported = false,
+            error = "Diagnostic STATUS result was not delivered before START acknowledgement",
+        ).also { sdDiagnosticBefore = it }
+        if (!v2StorageWorker.isShutdown) v2StorageWorker.execute {
+            runCatching { media.writeDiagnosticBefore(diagnosticBefore) }
+                .onFailure { error -> reportV2SdDiagnosticPersistenceFailure(error) }
+        }
+        startSdTick()
+        sdState(v2SdCaptureValue.copy(phase = "recording", busy = false, running = true,
+            sessionSequence = seq, error = null,
+            videoStatus = if (videoEnabled) "Starting video…" else "SD recording (video off)"))
+        if (videoEnabled) {
+            val started = try {
+                videoRecorder?.start(media.videoFile,
+                    onStarted = { info -> runOnUiThread {
+                        if (sdSessionGeneration == generation && sdMedia === media) {
+                            try {
+                                media.videoStarted(info)
+                                sdState(v2SdCaptureValue.copy(videoStatus = "Video recording; timestamps linked"))
+                            } catch (error: Exception) {
+                                sdState(v2SdCaptureValue.copy(videoStatus = "Video metadata error: ${error.message}"))
+                            }
+                        }
+                    } },
+                    onError = { message, _ -> runOnUiThread {
+                        if (sdSessionGeneration == generation && sdMedia === media) {
+                            runCatching { media.videoError(message) }
+                            sdState(v2SdCaptureValue.copy(videoStatus = "Camera failed: $message"))
+                        }
+                    } }) ?: false
+            } catch (_: Exception) { false }
+            if (!started) {
+                runCatching { media.videoError("Camera not started") }
+                sdState(v2SdCaptureValue.copy(videoStatus = "Camera unavailable — SD continues"))
+            }
+        }
+    }
+
+    fun onV2SdCaptureStopped(id: Long, seq: Long) {
+        stopSdTick()
+        if (sdFinishing) return
+        val media = sdMedia
+        if (media == null || media.sessionId != id || media.sequence != seq) {
+            sdState(v2SdCaptureValue.copy(phase = "failed", busy = false, running = false,
+                error = "STOP received, but media session identity mismatch"))
+            return
+        }
+        sdFinishing = true
+        sdState(v2SdCaptureValue.copy(phase = "finalizing", busy = true))
+        finishV2SdMedia(media, "completed", null)
+    }
+
+    fun onV2SdDiagnosticsCompleted(
+        seq: Long,
+        after: WoonaV2StorageDiagnostics.Capture,
+        sessionInfo: WoonaV2StorageDiagnostics.SessionInfoCapture,
+    ) {
+        val media = sdMedia
+        if (media == null || media.sequence != seq || v2StorageWorker.isShutdown) return
+        val before = sdDiagnosticBefore
+        v2StorageWorker.execute {
+            runCatching { media.writeDiagnosticAfter(after, before) }
+                .onFailure { error -> reportV2SdDiagnosticPersistenceFailure(error) }
+            runCatching { media.writeStoredSessionInfo(sessionInfo) }
+                .onFailure { error -> reportV2SdDiagnosticPersistenceFailure(error) }
+        }
+    }
+
+    private fun reportV2SdDiagnosticPersistenceFailure(error: Throwable) {
+        Log.e("WOONA_V2_STORAGE", "Could not persist V2 STORAGE diagnostic sidecar", error)
+        runOnUiThread {
+            sdState(v2SdCaptureValue.copy(
+                error = "V2 STORAGE diagnostic persistence failed: ${error.message}",
+            ))
+        }
+    }
+
+    fun onV2SdCaptureFailure(message: String) {
+        stopSdTick()
+        if (sdFinishing) return
+        sdAutoSyncPending = false
+        val media = sdMedia
+        if (media != null) {
+            sdFinishing = true
+            sdState(v2SdCaptureValue.copy(phase = "interrupted", busy = true, error = message))
+            finishV2SdMedia(media, "interrupted", message)
+        } else {
+            sdState(v2SdCaptureValue.copy(phase = "failed", busy = false, running = false,
+                error = message))
+        }
+    }
+
+    private fun finishV2SdMedia(media: V2SdSessionMedia, status: String, failure: String?) {
+        val generation = sdSessionGeneration
+        if (v2StorageWorker.isShutdown) {
+            sdState(v2SdCaptureValue.copy(phase = "interrupted", busy = false,
+                error = "Capture storage worker closed before video finalization"))
+            return
+        }
+        v2StorageWorker.execute {
+            val result = if (media.videoRequested) runCatching { videoRecorder?.stop() }
+                else Result.success(null)
+            val issue = result.exceptionOrNull()?.message ?: if (media.videoRequested && result.getOrNull() == null)
+                "Video did not produce a completed recording" else null
+            val metadataError = runCatching {
+                media.videoStopped(result.getOrNull())
+                media.finish(status, failure ?: issue)
+            }.exceptionOrNull()?.let { "SD/video metadata persistence: ${it.message}" }
+            runOnUiThread {
+                if (sdSessionGeneration == generation && sdMedia === media) {
+                    sdMedia = null
+                    sdDiagnosticBefore = null
+                    sdFinishing = false
+                    sdSyncAnchor = null
+                    v2SdProfileId = null
+                    v2SdQuestionnaire = null
+                    sdState(v2SdCaptureValue.copy(phase = if (metadataError == null) status else "failed", busy = false, running = false,
+                        videoStatus = if (metadataError != null) metadataError else if (!media.videoRequested) "SD sync metadata saved (video disabled)"
+                            else if (issue == null) "Video and sync metadata saved locally"
+                            else "Video stop issue: $issue", error = metadataError ?: failure ?: issue))
+                    closeResourcesWhenInactive()
+                }
+            }
+        }
+    }
+
+    fun onV2TimeSyncStatus(status: WoonaV2TimeSync.Diagnostics) {
+        if (!v2PreviewConnection) return
+        v2TimeSyncValue = status
+
+        if (v2LiveAutoSyncPending) {
+            if (status.running) return
+            if (status.error != null || status.collected != status.total || status.bestSample == null) {
+                v2LiveAutoSyncPending = false
+                onSessionError(status.error ?: "V2 Live TIME_SYNC incomplete")
+                return
+            }
+            val sample = status.bestSample
+            v2LiveAutoSyncPending = false
+            if (!startV2LiveDurableCapture(sample)) {
+                onSessionError("V2 Live recording could not open its durable capture")
+                return
+            }
+            val mask = uiState.v2SelectedStreamMask and uiState.v2StreamMask
+            if (mask == 0L || !bleSessionController.startV2Live(mask)) {
+                onSessionError("Cannot start V2 LIVE: check selected streams and BLE state")
+            }
+            return
+        }
+
+        if (!sdAutoSyncPending || v2SdCaptureValue.phase != "syncing" || status.running) return
+        if (status.error != null || status.collected != status.total || status.bestSample == null) {
+            sdAutoSyncPending = false
+            sdState(v2SdCaptureValue.copy(phase = "failed", busy = false,
+                error = status.error ?: "Incomplete TIME_SYNC"))
+            return
+        }
+        sdSyncAnchor = status.bestSample
+        val mask = uiState.v2SelectedStreamMask and uiState.v2StreamMask
+        if (mask == 0L || !bleSessionController.startV2SdCapture(mask,
+                v2SdCaptureValue.durationSeconds)) {
+            sdAutoSyncPending = false
+            sdState(v2SdCaptureValue.copy(phase = "failed", busy = false,
+                error = "Cannot send SD START — select streams and retry"))
+            return
+        }
+        sdState(v2SdCaptureValue.copy(phase = "starting", busy = true,
+            videoStatus = "TIME_SYNC done; waiting for SD START acknowledgement"))
+    }
+
+    fun onV2TimeSyncRequested() {
+        if (closeRequested || isDeviceOperationActive()) return
+        if (!v2PreviewConnection || !uiState.v2Ready ||
+            (uiState.v2Capabilities and (1L shl WoonaV2TimeSync.CAPABILITY_BIT)) == 0L ||
+            !bleSessionController.beginV2TimeSync()) {
+            v2TimeSyncValue = WoonaV2TimeSync.Diagnostics(error =
+                "TIME_SYNC unavailable: stop LIVE/Storage, check V2 connection and firmware")
+        }
+    }
+
+    private var lastV2StoragePublishMs = 0L
+    private fun publishV2Storage(epoch: Long, identity: String, state: V2StorageTransferCoordinator.Snapshot) {
+        val nowMs = monotonicNanosProvider() / 1_000_000L
+        if (state.downloading != null && state.downloading == v2StorageStateValue.downloadingSession && state.busy &&
+            nowMs - lastV2StoragePublishMs < 250L) return
+        lastV2StoragePublishMs = nowMs
+        var importedRecordingId: String? = null
+        var integrationError: String? = null
+        if (state.completed) {
+            val sequence = state.completedSession
+            val root = v2StorageRootDir
+            val database = woonaDatabase
+            if (sequence != null && root != null && database != null) {
+                try {
+                    importedRecordingId = V2SdRecordingImporter.importCompleted(root, identity, sequence, state.totalRecords, database)
+                } catch (error: Exception) {
+                    integrationError = "Данные скачаны, но добавление в общую историю не завершено: ${error.message}"
+                }
+            }
+        }
+        val local = if (state.completed || (!state.busy && state.downloading == null)) {
+            runCatching {
+                val root = requireNotNull(v2StorageRootDir)
+                V2StoredRecordStore(root, identity).localSessions()
+            }.getOrNull()
+        } else null
+        runOnUiThread {
+            if (epoch == v2StorageEpoch.get()) {
+                v2StorageStateValue = v2StorageStateValue.copy(
+                    localSessions = local ?: v2StorageStateValue.localSessions,
+                    busy = state.busy, sessions = state.sessions,
+                    downloadingSession = state.downloading,
+                    savedRecords = state.savedRecords, totalRecords = state.totalRecords,
+                    completed = state.completed, error = integrationError ?: state.error)
+                if (importedRecordingId != null) recordingChangedListener()
+            }
+        }
+    }
+
+    /** Only call on v2StorageWorker, never the BLE callback thread. */
+    private fun ensureV2Storage(epoch: Long): V2StorageTransferCoordinator {
+        v2StorageCoordinator?.let { return it }
+        val identity = requireNotNull(v2StorageAddress) { "BLE device address unavailable" }
+        val root = requireNotNull(v2StorageRootDir) { "Persistent SD storage directory unavailable" }
+        val store = V2StoredRecordStore(root, identity)
+        return V2StorageTransferCoordinator(
+            sendRequest = { type, payload ->
+                if (epoch != v2StorageEpoch.get() ||
+                    !bleSessionController.sendV2StorageCommand(type, payload))
+                    error("BLE V2 Storage command rejected")
+            },
+            firstMissing = store::firstMissingRecord,
+            persist = { frame ->
+                val record = store.save(frame)
+                runCatching {
+                    V2SdSessionMedia.firstStoredBlockOffsetMs(root, identity,
+                        record.sessionSequence, record.timestampUs)
+                }.onSuccess { offset ->
+                    if (offset != null) runOnUiThread {
+                        if (epoch == v2StorageEpoch.get()) {
+                            val timingText = if (offset < 0.0) {
+                                appTextResolver.getString(
+                                    R.string.v2_sd_video_offset_early,
+                                    kotlin.math.abs(offset),
+                                )
+                            } else {
+                                appTextResolver.getString(
+                                    R.string.v2_sd_video_offset_late,
+                                    offset,
+                                )
+                            }
+                            v2SdCaptureValue = v2SdCaptureValue.copy(videoStatus = timingText)
+                        }
+                    }
+                }
+            },
+            onUpdate = { publishV2Storage(epoch, identity, it) },
+        ).also { v2StorageCoordinator = it }
+    }
+
+    private fun canUseV2Storage() = v2PreviewConnection && !v2SdCaptureValue.busy &&
+        !v2SdCaptureValue.running && uiState.v2Ready &&
+        uiState.v2DeviceSessionMode == 0 && !uiState.v2LiveRunning &&
+        (uiState.v2Capabilities and ((1L shl 7) or (1L shl 8))) ==
+            ((1L shl 7) or (1L shl 8))
+
+    private fun storageAction(stopping: Boolean = false, action: (V2StorageTransferCoordinator) -> Unit) {
+        if (closeRequested || !v2PreviewConnection || v2StorageWorker.isShutdown) return
+        if (!stopping) {
+            if (isDeviceOperationActive() || !canUseV2Storage()) return
+            v2StorageStateValue = v2StorageStateValue.copy(busy = true, completed = false, error = null)
+        }
+        val epoch = v2StorageEpoch.get()
+        v2StorageWorker.execute {
+            if (epoch != v2StorageEpoch.get()) return@execute
+            try { action(ensureV2Storage(epoch)) }
+            catch (error: Exception) {
+                runOnUiThread {
+                    if (epoch == v2StorageEpoch.get())
+                        v2StorageStateValue = v2StorageStateValue.copy(busy = false,
+                            downloadingSession = null, error = error.message ?: "V2 Storage error")
+                }
+            }
+        }
+    }
+
+    fun onV2StorageRefreshRequested() = storageAction {
+        it.refresh()
+    }
+    fun onV2LocalSessionRefreshRequested() {
+        if (v2StorageWorker.isShutdown) return
+        val identity = v2StorageAddress ?: return
+        val epoch = v2StorageEpoch.get()
+        val root = v2StorageRootDir ?: return
+        v2StorageWorker.execute {
+            val local = runCatching { V2StoredRecordStore(root, identity).localSessions() }
+                .getOrDefault(emptyList())
+            runOnUiThread {
+                if (epoch == v2StorageEpoch.get()) v2StorageStateValue = v2StorageStateValue.copy(localSessions = local)
+            }
+        }
+    }
+    fun onV2StorageDownloadRequested(sequence: Long) {
+        if (sequence <= 0L || v2StorageStateValue.busy) return
+        // The card was selected by its persistent storage_session_seq. Do not
+        // replace that identity with a list index or invalidate it by forcing a
+        // second catalog refresh between the tap and START_STORED_TRANSFER.
+        storageAction { it.download(sequence) }
+    }
+    fun onV2StorageStopRequested() = storageAction(stopping = true) { it.stop() }
+
+    fun onV2StorageFrame(frame: V2Frame) {
+        val epoch = v2StorageEpoch.get()
+        if (!v2StorageWorker.isShutdown) v2StorageWorker.execute {
+            if (epoch == v2StorageEpoch.get()) v2StorageCoordinator?.onFrame(frame)
+        }
+    }
+
+    fun onV2StorageFailure(reason: String) {
+        val epoch = v2StorageEpoch.get()
+        if (!v2StorageWorker.isShutdown) v2StorageWorker.execute {
+            if (epoch == v2StorageEpoch.get())
+                v2StorageCoordinator?.interrupted(reason)
+        }
+    }
+
+    private fun resetV2Storage(reason: String?) {
+        v2StorageEpoch.incrementAndGet()
+        if (!v2StorageWorker.isShutdown) v2StorageWorker.execute {
+            v2StorageCoordinator = null
+        }
+        v2StorageStateValue = V2StorageUiState(error = reason)
+    }
+
     @Volatile
     private var recordingChangedListener: () -> Unit = onRecordingChanged
     @Volatile
@@ -137,6 +641,24 @@ class DeviceFeatureController(
         val request = synchronized(this) { finalizationRequest }
         if (request != null) dispatchFinalization(request)
     }
+    private val v2LiveFinalizeRunnable = Runnable {
+        val shouldFinalize = synchronized(this) {
+            if (!v2LiveDurable || !v2LiveStopAckReceived || recordingFinalized) false
+            else {
+                v2LiveDurable = false
+                true
+            }
+        }
+        if (shouldFinalize) {
+            finalizeRecording(RecordingStatus.COMPLETED).whenComplete { _, failure ->
+                val stop = synchronized(this) {
+                    v2LiveStopOutcome.also { v2LiveStopOutcome = null }
+                }
+                if (failure == null) stop?.complete(Unit)
+                else stop?.completeExceptionally(failure)
+            }
+        }
+    }
     private val linkMonitorRunnable: Runnable = object : Runnable {
         override fun run() {
             if (linkMonitorRunning) {
@@ -157,8 +679,12 @@ class DeviceFeatureController(
     fun isLiveCapture(): Boolean = currentRecording?.source == RecordingSource.LIVE && isCaptureActive()
 
     fun isCaptureActive(): Boolean = !recordingFinalized || recordingFinalizing || disconnectInProgress.get() || teardownPending
+    fun isDeviceOperationActive(): Boolean = isCaptureActive() || v2SdCaptureValue.busy ||
+        v2SdCaptureValue.running || v2StorageStateValue.busy || v2TimeSyncValue.running
     fun isV2PreviewConnection(): Boolean = v2PreviewConnection
     fun isV2PreviewForeground(): Boolean = v2PreviewConnection && v2PreviewForeground
+    fun isV2LiveRecordingActive(): Boolean = v2PreviewConnection && !recordingFinalized &&
+        currentRecording?.source == RecordingSource.LIVE
     fun shouldRetainConnection(): Boolean = isCaptureActive() || v2PreviewConnection
     fun connectionUiGeneration(): Long = connectionUiGeneration.get()
     fun captureIdentity(): String? = currentRecordingId
@@ -214,8 +740,8 @@ class DeviceFeatureController(
         bleSessionController.connect(address) { connectionUiGeneration.incrementAndGet() }
     }
 
-    fun onV2PreviewConnectRequested(address: String) {
-        if (isCaptureActive() || uiState.isReplayRunning || uiState.isReplayPreparing) {
+    fun onV2PreviewConnectRequested(address: String, sdMode: Boolean = false) {
+        if (closeRequested || isDeviceOperationActive() || uiState.isReplayRunning || uiState.isReplayPreparing) {
             uiStateHolder.showError(appTextResolver.getString(R.string.v2_finish_capture_first))
             return
         }
@@ -224,6 +750,21 @@ class DeviceFeatureController(
         pendingTransportDiagnostics.clear()
         awaitingCaptureReady = false
         packetCaptureController.stopCapture()
+        resetV2Storage(null)
+        v2TimeSyncValue = WoonaV2TimeSync.Diagnostics()
+        sdAutoSyncPending = false
+        sdSyncAnchor = null
+        sdMedia = null
+        stopSdTick()
+        v2SdProfileId = null
+        v2SdQuestionnaire = null
+        sdSessionGeneration++
+        sdFinishing = false
+        sdChosenInConnectionDialog = sdMode
+        sdState(V2SdCaptureUiState())
+        v2StorageAddress = address
+        v2StorageStateValue = V2StorageUiState(deviceHash = V2StoredRecordStore.deviceHash(address))
+        onV2LocalSessionRefreshRequested()
         v2PreviewConnection = true
         v2PreviewForeground = true
         uiStateHolder.onV2PreviewConnecting()
@@ -233,7 +774,7 @@ class DeviceFeatureController(
 
     /** V2 is opt-in because HELLO permanently ends Legacy streaming for this BLE connection. */
     fun onV2DiscoveryRequested() {
-        if (!v2PreviewConnection || isCaptureActive()) {
+        if (!v2PreviewConnection || isDeviceOperationActive()) {
             uiStateHolder.showError(appTextResolver.getString(R.string.v2_finish_capture_first))
             return
         }
@@ -246,22 +787,44 @@ class DeviceFeatureController(
 
     fun onV2StreamToggled(streamId: Int) = uiStateHolder.toggleV2Stream(streamId)
 
-    /** Starts a diagnostic preview; no recording row, file writer or camera is started. */
+    /** Starts a normal durable Recording over V2 LIVE. MainActivity creates the
+     * questionnaire/DB row first; TIME_SYNC anchors device timestamps before DATA. */
     fun onV2LiveStartRequested() {
-        if (!v2PreviewConnection || isCaptureActive() || !uiState.v2Ready ||
+        val prepared = currentRecording
+        if (!v2PreviewConnection || sdChosenInConnectionDialog || prepared == null ||
+            recordingFinalized || recordingFinalizing || synchronizedCaptureStarted ||
+            v2SdCaptureValue.busy || v2SdCaptureValue.running || !uiState.v2Ready ||
             uiState.v2PreviewStage !in setOf(V2PreviewStage.READY, V2PreviewStage.STOPPED)) return
         val selectedMask = uiState.v2SelectedStreamMask and uiState.v2StreamMask
+        if (selectedMask == 0L) {
+            onSessionError("Select at least one V2 stream")
+            return
+        }
+        if ((uiState.v2Capabilities and (1L shl WoonaV2TimeSync.CAPABILITY_BIT)) == 0L) {
+            onSessionError("V2 Live requires TIME_SYNC support")
+            return
+        }
+        uiStateHolder.videoReady()
         uiStateHolder.onV2StartRequested()
-        if (selectedMask == 0L || !bleSessionController.startV2Live(selectedMask)) {
-            uiStateHolder.onV2DiscoveryFailed("Cannot start V2 LIVE: check selected streams and BLE state")
+        v2LiveAutoSyncPending = true
+        v2LiveClockSample = null
+        v2LiveStopAckReceived = false
+        cancel(v2LiveFinalizeRunnable)
+        if (!bleSessionController.beginV2TimeSync()) {
+            v2LiveAutoSyncPending = false
+            onSessionError("Unable to start TIME_SYNC for V2 Live")
         }
     }
 
     fun onV2LiveStopRequested() {
-        if (!v2PreviewConnection || uiState.v2PreviewStage != V2PreviewStage.RUNNING) return
+        if (!v2PreviewConnection ||
+            uiState.v2PreviewStage !in setOf(V2PreviewStage.RUNNING, V2PreviewStage.STOPPING)) return
+        if (uiState.v2PreviewStage == V2PreviewStage.STOPPING) return
         uiStateHolder.onV2StopRequested()
         if (!bleSessionController.stopV2Live()) {
-            uiStateHolder.onV2DiscoveryFailed("Cannot stop V2 preview: session is not running")
+            val reason = "Cannot stop V2 Live: session is not running"
+            uiStateHolder.onV2DiscoveryFailed(reason)
+            if (isV2LiveRecordingActive()) onSessionError(reason)
         }
     }
 
@@ -269,7 +832,7 @@ class DeviceFeatureController(
      * cannot leave a new PREPARING recording behind after rejecting the start. */
     @Synchronized
     fun createRecordingSession(create: () -> Recording): Recording {
-        check(!closeRequested && recordingFinalized && !recordingFinalizing && !disconnectInProgress.get() && !teardownPending) {
+        check(!closeRequested && !isDeviceOperationActive()) {
             "Wait for the previous capture to finish before starting another recording"
         }
         check(!captureRequiresRestart) { "A capture storage failure requires closing and reopening Woona before starting another recording." }
@@ -326,6 +889,21 @@ class DeviceFeatureController(
         }
         deleteSnapshotFiles(staleSnapshot)
         notifyRecordingChanged()
+    }
+
+    /** Foreground-service/UI Stop: V2 Live must receive STOP_ACK before finalization. */
+    fun requestCaptureStop(executor: Executor): CompletableFuture<Unit> {
+        if (!isV2LiveRecordingActive() || uiState.v2PreviewStage !in
+            setOf(V2PreviewStage.RUNNING, V2PreviewStage.STOPPING, V2PreviewStage.STOPPED)) {
+            return requestDisconnect(executor)
+        }
+        val outcome = synchronized(this) {
+            v2LiveStopOutcome?.takeUnless { it.isDone } ?: CompletableFuture<Unit>().also {
+                v2LiveStopOutcome = it
+            }
+        }
+        runOnUiThread { onV2LiveStopRequested() }
+        return outcome
     }
 
     /** The same process-owned outcome is returned to every concurrent stop caller. */
@@ -603,32 +1181,141 @@ class DeviceFeatureController(
         uiStateHolder.zoomChart(scaleFactor, anchorFractionY)
     }
 
+    private fun startV2LiveDurableCapture(sample: WoonaV2TimeSync.Sample): Boolean {
+        val recording = currentRecording ?: return false
+        synchronized(this) {
+            if (recordingFinalized || recordingFinalizing || captureStopRequested ||
+                disconnectInProgress.get() || teardownPending || closeRequested ||
+                synchronizedCaptureStarted) return false
+            val phoneNowNs = monotonicNanosProvider()
+            val wallNowMs = wallClockMillisProvider()
+            val sampleWallMs = wallNowMs +
+                Math.floorDiv(sample.phoneMidNs - phoneNowNs, 1_000_000L)
+            v2LiveClockSample = sample
+            v2LiveClockWallAnchorMs = sampleWallMs
+            v2LiveClockPhoneAnchorNs = sample.phoneMidNs
+            v2LiveStopAckReceived = false
+            v2LiveCanonicalCounter.set(0L)
+            synchronizedCaptureStarted = true
+            v2LiveDurable = true
+            bleSessionController.setCaptureActive(true)
+            startLinkMonitor()
+            captureSyncMetadata = captureSyncMetadata?.copy(
+                sensor = SyncClockAnchor(
+                    event = "v2_time_sync_anchor",
+                    absoluteUtc = Instant.ofEpochMilli(sampleWallMs).toString(),
+                    wallClockEpochMillis = sampleWallMs,
+                    monotonicTimeNs = sample.phoneMidNs,
+                    monotonicClock = "android.elapsedRealtimeNanos",
+                    samplingUncertaintyNs = (sample.correctedRttNs / 2L).coerceAtLeast(0L),
+                ),
+            )
+            resetCaptureSession()
+            currentRecordingId?.let { woonaDatabase?.markRecording(it) }
+            persistSyncMetadata()
+            packetCaptureController.recordDiagnosticEvent(
+                PacketDiagnosticType.INFO,
+                "V2 Live durable capture started; canonical writer active",
+            )
+            if (recording.videoRequested) startVideo() else uiStateHolder.videoStarted(0.0)
+            startPolarRecording()
+            notifyRecordingChanged()
+        }
+        return true
+    }
+
+    /** Called on the BLE callback path before the bounded UI-preview queue. */
+    fun prepareV2LiveDurableFragment(
+        event: WoonaV2LiveSession.Event.Samples,
+    ): V2LiveCanonicalizer.DurableFragment? {
+        val owner = currentRecordingId ?: return null
+        val sample = v2LiveClockSample ?: return null
+        if (!v2LiveDurable || recordingFinalized || !synchronizedCaptureStarted) return null
+        return try {
+            val phoneNs = sample.toAndroidElapsedNs(event.block.timestampUs)
+            val wallMs = Math.addExact(
+                v2LiveClockWallAnchorMs,
+                Math.floorDiv(phoneNs - v2LiveClockPhoneAnchorNs, 1_000_000L),
+            )
+            if (v2LiveStopAckReceived) {
+                cancel(v2LiveFinalizeRunnable)
+                schedule(v2LiveFinalizeRunnable, V2_LIVE_DRAIN_QUIET_MS)
+            }
+            val canonicalCounter = (v2LiveCanonicalCounter.addAndGet(1L + event.missingStreamBlocks) - 1L) and 0xffff_ffffL
+            V2LiveCanonicalizer.DurableFragment(
+                packet = V2LiveCanonicalizer.packet(event, canonicalCounter),
+                wallClockMillis = wallMs,
+                monotonicNs = phoneNs,
+            )
+        } catch (error: Exception) {
+            runOnUiThread {
+                if (currentRecordingId == owner && !recordingFinalized) onSessionError("V2 Live canonicalization/timestamp mapping failed", error)
+            }
+            null
+        }
+    }
+
+    fun onV2LiveStopped(sessionId: Long) {
+        if (!v2PreviewConnection) return
+        uiStateHolder.onV2LiveStopped()
+        if (!v2LiveDurable) return
+        v2LiveStopAckReceived = true
+        packetCaptureController.recordDiagnosticEvent(
+            PacketDiagnosticType.INFO,
+            "V2 Live STOP_ACK id=$sessionId; waiting for late DATA drain",
+        )
+        cancel(v2LiveFinalizeRunnable)
+        schedule(v2LiveFinalizeRunnable, V2_LIVE_DRAIN_QUIET_MS)
+    }
+
     fun onResume() { v2PreviewForeground = true }
 
     fun onV2LiveStarted() {
         if (!v2PreviewConnection) return
         uiStateHolder.onV2LiveStarted()
-        if (!v2PreviewForeground) onV2LiveStopRequested()
+        if (!v2PreviewForeground && !v2LiveDurable) onV2LiveStopRequested()
     }
 
     fun onPause() {
         if (v2PreviewConnection) {
             v2PreviewForeground = false
-            // Even an unknown/failed handshake may already have switched firmware
-            // to V2 while STORAGE is active. Never disconnect implicitly. Stop
-            // only the LIVE session whose START_ACK belongs to our controller.
-            if (uiState.v2LiveRunning) onV2LiveStopRequested()
+            // A durable V2 Live recording is owned by the foreground service.
+            if (uiState.v2LiveRunning && !v2LiveDurable) onV2LiveStopRequested()
         }
-        // Ordinary capture is owned by its foreground service and explicit Stop.
     }
 
     fun onBleStateChanged(state: BleSessionState) {
+        if (state == BleSessionState.DISCONNECTED || state == BleSessionState.FAILED) {
+            resetV2Storage("BLE disconnected — resume the transfer after reconnecting")
+            v2TimeSyncValue = WoonaV2TimeSync.Diagnostics(error = "BLE disconnected")
+            if (v2SdCaptureValue.busy || v2SdCaptureValue.running)
+                onV2SdCaptureFailure("BLE disconnected during SD capture; sensor state unknown")
+        }
         if (v2PreviewConnection) {
+            val durableRecording = isV2LiveRecordingActive()
             uiStateHolder.onSessionStateChanged(state)
             if (state == BleSessionState.FAILED) {
                 uiStateHolder.onV2DiscoveryFailed(appTextResolver.getString(R.string.v2_connection_failed))
             }
-            if (state == BleSessionState.DISCONNECTED) v2PreviewConnection = false
+            if (state == BleSessionState.DISCONNECTED || state == BleSessionState.FAILED) {
+                v2PreviewConnection = false
+                v2LiveAutoSyncPending = false
+                cancel(v2LiveFinalizeRunnable)
+                if (durableRecording) {
+                    v2LiveDurable = false
+                    v2LiveStopAckReceived = false
+                    finalizeRecording(
+                        if (state == BleSessionState.FAILED) RecordingStatus.FAILED
+                        else RecordingStatus.INTERRUPTED,
+                    ).whenComplete { _, failure ->
+                        val stop = synchronized(this) {
+                            v2LiveStopOutcome.also { v2LiveStopOutcome = null }
+                        }
+                        if (failure == null) stop?.complete(Unit)
+                        else stop?.completeExceptionally(failure)
+                    }
+                }
+            }
             return
         }
         val unexpectedDisconnect =
@@ -804,6 +1491,7 @@ class DeviceFeatureController(
         manualDisconnectPending = true
         stopLinkMonitor()
         packetReplayController?.close()
+        if (v2SdCaptureValue.running || v2SdCaptureValue.busy) onV2SdCaptureFailure("Controller closed during SD capture")
         finalizeRecording(RecordingStatus.INTERRUPTED).whenComplete { _, failure ->
             if (failure == null) closeResourcesWhenInactive()
         }
@@ -811,7 +1499,7 @@ class DeviceFeatureController(
 
     private fun closeResourcesWhenInactive() {
         synchronized(this) {
-            if (!closeRequested || resourcesClosed || isCaptureActive()) return
+            if (!closeRequested || resourcesClosed || isCaptureActive() || sdFinishing) return
             resourcesClosed = true
         }
         val staleSnapshot = synchronized(exportLock) {
@@ -821,6 +1509,9 @@ class DeviceFeatureController(
         }
         deleteSnapshotFiles(staleSnapshot)
         bleSessionController.close()
+        v2StorageEpoch.incrementAndGet()
+        stopSdTick()
+        v2StorageWorker.shutdown()
         polarSessionManager?.close()
         try { polarFileStore?.close() }
         catch (error: PolarPersistenceException) { Log.e("WOONA_CAPTURE", "Polar file closure previously failed", error) }
@@ -900,18 +1591,22 @@ class DeviceFeatureController(
     ) {
         if (!synchronizedCaptureStarted || recordingFinalized) return
         captureSyncMetadata = captureSyncMetadata?.copy(
-            lastSensorPacketMonotonicNs = receivedAtMonotonicNs,
+            lastSensorPacketMonotonicNs = if (v2LiveClockSample != null)
+                maxOf(captureSyncMetadata?.lastSensorPacketMonotonicNs ?: receivedAtMonotonicNs, receivedAtMonotonicNs)
+            else receivedAtMonotonicNs,
         )
         if (firstSensorFragmentRecorded) return
         firstSensorFragmentRecorded = true
         val current = captureSyncMetadata ?: return
         val sensor = SyncClockAnchor(
-            event = "first_accepted_sensor_packet",
+            event = if (v2LiveClockSample != null) "first_v2_sensor_packet_timesync_mapped" else "first_accepted_sensor_packet",
             absoluteUtc = Instant.ofEpochMilli(receivedAtMillis).toString(),
             wallClockEpochMillis = receivedAtMillis,
             monotonicTimeNs = receivedAtMonotonicNs,
             monotonicClock = "android.elapsedRealtimeNanos",
-            samplingUncertaintyNs = 0L,
+            samplingUncertaintyNs = if (v2LiveClockSample != null) {
+                (v2LiveClockSample?.correctedRttNs ?: 0L) / 2L
+            } else 0L,
         )
         val video = current.video?.let { existing ->
             existing.firstFrameMonotonicNs?.let { firstFrame ->
@@ -938,7 +1633,7 @@ class DeviceFeatureController(
 
     @Synchronized
     fun onTransportDiagnostic(message: String) {
-        if (closeRequested || v2PreviewConnection) return // Never append preview diagnostics to an old recording.
+        if (closeRequested || (v2PreviewConnection && !v2LiveDurable)) return
         if (awaitingCaptureReady) {
             pendingTransportDiagnostics += message
             return
@@ -956,7 +1651,7 @@ class DeviceFeatureController(
             showErrorOnMainThread(details)
             return
         }
-        if (v2PreviewConnection) {
+        if (v2PreviewConnection && (currentRecordingId == null || recordingFinalized)) {
             awaitingCaptureReady = false
             uiStateHolder.onV2DiscoveryFailed(details)
             return
@@ -976,13 +1671,18 @@ class DeviceFeatureController(
             uiStateHolder.showError(details)
             if (disconnectedQuality != null) updateConnectionQuality(disconnectedQuality)
         } finally {
-            failureRecordingId?.let { finalizeRecording(RecordingStatus.FAILED, it) }
+            failureRecordingId?.let {
+                val stop = synchronized(this) { v2LiveStopOutcome.also { v2LiveStopOutcome = null } }
+                finalizeRecording(RecordingStatus.FAILED, it).whenComplete { _, failure ->
+                    stop?.completeExceptionally(failure ?: IllegalStateException(details))
+                }
+            }
         }
     }
 
     private fun stageCaptureFailure(code: String, details: String): String? = synchronized(this) {
         val recordingId = currentRecordingId
-        if (recordingId == null || recordingFinalized || v2PreviewConnection) return@synchronized null
+        if (recordingId == null || recordingFinalized) return@synchronized null
         // Keep the first generic cause; a storm of repeated callbacks must not
         // starve the sealing loop. Specific packet/Polar errors take precedence.
         if (!captureRequiresRestart && pendingCaptureFailure == null) {
@@ -1423,6 +2123,12 @@ class DeviceFeatureController(
             val disconnectAfterFinalization = synchronized(this) {
                 recordingFinalized = true
                 synchronizedCaptureStarted = false
+                v2LiveDurable = false
+                v2LiveAutoSyncPending = false
+                v2LiveStopAckReceived = false
+                v2LiveClockSample = null
+                v2LiveCanonicalCounter.set(0L)
+                cancel(v2LiveFinalizeRunnable)
                 if (recording.source == RecordingSource.LIVE) teardownPending = true
                 recording.source == RecordingSource.LIVE && !disconnectInProgress.get()
             }
@@ -1614,7 +2320,8 @@ class DeviceFeatureController(
     @Synchronized
     fun onCaptureServiceFailure(code: String, message: String, error: RuntimeException,
                                 expectedRecordingId: String? = currentRecordingId) {
-        if (expectedRecordingId != currentRecordingId || v2PreviewConnection || !isLiveCapture()) return
+        if (expectedRecordingId != currentRecordingId ||
+            !isLiveCapture()) return
         val details = "$code: $message: $error"
         if (code == "camera_foreground_unavailable") {
             handleVideoFailure(details)
@@ -1817,6 +2524,7 @@ class DeviceFeatureController(
         }
         private const val CAPTURE_FINISH_TIMEOUT_MILLIS = 2_000L
         private const val FINALIZATION_RETRY_DELAY_MILLIS = 1_000L
+        private const val V2_LIVE_DRAIN_QUIET_MS = 1_000L
         private const val RECOVERY_RETRY_DELAY_MILLIS = 30_000L
         private const val LINK_MONITOR_INTERVAL_MILLIS = 1_000L
         private const val WEAK_ALARM_DELAY_MILLIS = 5_000L

@@ -124,6 +124,7 @@ data class ServerSyncCounts(
     val synced: Int,
     val failed: Int,
     val lastErrorMessage: String? = null,
+    val lastErrorItem: String? = null,
 )
 
 data class RemoteProfileVersion(
@@ -295,6 +296,13 @@ fun WoonaDatabase.markProfileSyncError(
     )
 }
 
+// protocol_version is nullable on historical recordings. IS keeps that case eligible.
+private const val INCOMPLETE_SD_IMPORT = "r.protocol_version IS 'v2-storage' AND r.questionnaire_validation_state='legacy_incomplete'"
+
+fun WoonaDatabase.isIncompleteSdImport(recordingId: String): Boolean = readableDatabase.rawQuery(
+    "SELECT 1 FROM recordings r WHERE r.id=? AND $INCOMPLETE_SD_IMPORT", arrayOf(recordingId),
+).use { it.moveToFirst() }
+
 fun WoonaDatabase.pendingRecordingIds(): List<String> =
     readableDatabase.rawQuery(
         """
@@ -302,6 +310,7 @@ fun WoonaDatabase.pendingRecordingIds(): List<String> =
         JOIN server_sync_state s ON s.recording_id=r.id
         WHERE r.status IN ('completed','failed','interrupted')
           AND (s.state IN ('pending','retryable_error') OR (s.state='permanent_error' AND s.last_error_code='server_not_configured'))
+          AND NOT ($INCOMPLETE_SD_IMPORT)
           AND (r.remote_copy=0 OR s.server_receipt_sha256 IS NOT NULL)
           AND NOT EXISTS (
               SELECT 1 FROM artifacts a
@@ -730,26 +739,30 @@ fun WoonaDatabase.serverSyncCounts(): ServerSyncCounts =
     readableDatabase.rawQuery(
         """
         WITH sync_items AS (
-          SELECT state,last_error_code,last_error_message,updated_at_utc FROM server_sync_state
+          SELECT 'recording ' || s.recording_id AS item,s.state,s.last_error_code,s.last_error_message,s.updated_at_utc
+          FROM server_sync_state s
+          JOIN recordings r ON r.id=s.recording_id
+          WHERE NOT ($INCOMPLETE_SD_IMPORT)
           UNION ALL
-          SELECT server_sync_state,last_error_code,last_error_message,client_created_at_utc
+          SELECT 'profile ' || id,server_sync_state,last_error_code,last_error_message,client_created_at_utc
           FROM dog_profile_versions
+        ), last_failure AS (
+          SELECT item,COALESCE(NULLIF(last_error_message,''),last_error_code) AS reason
+          FROM sync_items WHERE state IN ('retryable_error','permanent_error')
+          ORDER BY updated_at_utc DESC,item LIMIT 1
         )
         SELECT
           SUM(CASE WHEN state='pending' THEN 1 ELSE 0 END),
           SUM(CASE WHEN state='uploading' THEN 1 ELSE 0 END),
           SUM(CASE WHEN state='synced' THEN 1 ELSE 0 END),
           SUM(CASE WHEN state IN ('retryable_error','permanent_error') THEN 1 ELSE 0 END),
-          (SELECT COALESCE(NULLIF(last_error_message,''),last_error_code)
-           FROM sync_items
-           WHERE state IN ('retryable_error','permanent_error')
-           ORDER BY updated_at_utc DESC LIMIT 1)
+          (SELECT reason FROM last_failure), (SELECT item FROM last_failure)
         FROM sync_items
         """.trimIndent(),
         null,
     ).use { cursor ->
         cursor.moveToFirst()
-        ServerSyncCounts(cursor.getInt(0), cursor.getInt(1), cursor.getInt(2), cursor.getInt(3), cursor.getString(4))
+        ServerSyncCounts(cursor.getInt(0), cursor.getInt(1), cursor.getInt(2), cursor.getInt(3), cursor.getString(4), cursor.getString(5))
     }
 
 fun WoonaDatabase.restoreServerMetadata(

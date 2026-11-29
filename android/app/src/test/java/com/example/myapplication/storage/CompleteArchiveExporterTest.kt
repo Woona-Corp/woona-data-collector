@@ -1,6 +1,7 @@
 package com.example.myapplication.storage
 
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.io.IOException
@@ -114,7 +115,11 @@ class CompleteArchiveExporterTest {
         assertThrows(IllegalArgumentException::class.java) {
             CompleteArchiveExporter().export(listOf(CompleteArchiveExporter.Root("data/Woona", root), CompleteArchiveExporter.Root("data/Woona", root)), snapshot, File(base, "out.zip"), "{}")
         }
-        Files.createSymbolicLink(File(root, "escape.bin").toPath(), snapshot.toPath())
+        try {
+            Files.createSymbolicLink(File(root, "escape.bin").toPath(), snapshot.toPath())
+        } catch (failure: Exception) {
+            assumeTrue("Symbolic links are unavailable on this host: ${failure.message}", false)
+        }
         assertThrows(IllegalArgumentException::class.java) {
             CompleteArchiveExporter().export(listOf(CompleteArchiveExporter.Root("data/Woona", root)), snapshot, File(base, "out.zip"), "{}")
         }
@@ -163,11 +168,12 @@ class CompleteArchiveExporterTest {
         }
     }
     @Test fun legalImportedFilenamesArePortableAndOriginalNamesRemainInManifest() = fixture { base, root, snapshot ->
-        File(root, "reference-ECG: 100%.csv").writeText("reference")
+        assertEquals("reference-ECG%3A 100%25.csv", CompleteArchiveExporter.portablePath("reference-ECG: 100%.csv"))
+        File(root, "reference-ECG 100%.csv").writeText("reference")
         val output = CompleteArchiveExporter().export(listOf(CompleteArchiveExporter.Root("data/Woona", root)), snapshot, File(base, "out.zip"), "{}")
         ZipFile(output).use { zip ->
-            assertEquals("reference", zip.getInputStream(zip.getEntry("data/Woona/reference-ECG%3A 100%25.csv")).reader().readText())
-            assertTrue(zip.getInputStream(zip.getEntry("manifest.json")).reader().readText().contains("reference-ECG: 100%.csv"))
+            assertEquals("reference", zip.getInputStream(zip.getEntry("data/Woona/reference-ECG 100%25.csv")).reader().readText())
+            assertTrue(zip.getInputStream(zip.getEntry("manifest.json")).reader().readText().contains("reference-ECG 100%.csv"))
         }
     }
     @Test fun legacyAllowlistExcludesCredentialsAndOldArchives() {
